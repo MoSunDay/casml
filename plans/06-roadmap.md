@@ -13,7 +13,7 @@
 | M3 | 类型系统 | 泛型单态化、enum+match 穷尽、owned/drop；core v0；[[drop(fn)]] 绑定与 drop glue 直接调用（无 vtable）；聚合 glue 递归（struct 字段/数组元素逆序）；[[must_use]]（E106） |
 | M4 | C 互操作 | 头文件导入（cc -E）、extern 生命周期契约（[[retain]]/[[borrowed]]/[[nullable]]/[[noalias]]，违规 B007）、[[export]] 生成头、.cl+.c 混链 |
 | M5 | ASM 互操作 | kernels + 三语言混编示例；SysV ABI 文档；tier 迁移演练：同一模块 .cl / --emit-c 冻结 C / .asm 内核三形态共存构建、差分一致 |
-| M6 | 库 | collections/io/net(epoll+HTTP/1.1)/log/json；echo 示例 + 压测 |
+| M6 | 库 | collections/io/net（ae 架构事件循环 + HTTP/1.1）/log/json；echo 示例 + 压测 |
 | M7 | 工具链 | NLL 借检、fmt/doc/最小 LSP、clcheck、CI 矩阵、cllift（C→.cl 提升） |
 | M8 | 对标/冻结 | bench 对齐手写 C；--emit-c 冻结示例；freeze manifest |
 | M9 | 自举 | clc 用 .cl 重写并通过自身测试 |
@@ -61,10 +61,10 @@
 | M0 | `plans/*.md`、`docs/`、`tools/check-secrets.sh`、`Makefile`（build / test / ci）、CI 配置、`src/` `libs/` `tests/` 骨架 |
 | M1 | `src/clc` 可执行文件、`src/` 词法 / 语法 / 类型 / CGen、`examples/hello.cl`、`examples/struct.cl`、`examples/mixed/`（clbuild 混编 .cl + .c） |
 | M2 | `src/borrow/`（词法区域 loan + drop 全路径 / 跳转约束检查）、`tests/compile-fail/` 框架与首批用例 |
-| M3 | 泛型单态化、enum/match 穷尽检查、owned/drop 插桩；`libs/core/{alloc,mem,str,fmt,result,panic}` v0 |
+| M3 | 泛型单态化、enum/match 穷尽检查、owned/drop 插桩；`libs/core/{alloc,mem,str,fmt,result,panic}` v0（str 为 SDS 式动态字符串，设计参考 `link_repos/redis/src/sds.c`） |
 | M4 | `cc -E` 头导入、`extern` 生命周期契约注解检查（`[[retain]]/[[borrowed]]/[[nullable]]/[[noalias]]`，B007）、`[[export]]` → `gen/*.h` 生成器、`.cl + .c` 混链示例 |
 | M5 | `libs/kernels/*.{asm,cl}`、三语言混编示例、`docs/abi-sysv.md` |
-| M6 | `libs/collections`、`libs/io`、`libs/net`（epoll + HTTP/1.1）、`libs/log`、`libs/json`；`examples/echo` + 压测脚本与首批基线 |
+| M6 | `libs/collections`、`libs/io`、`libs/net`（ae 架构 loop + HTTP/1.1）、`libs/log`、`libs/json`；`examples/echo` + 压测脚本与首批基线 |
 | M7 | NLL 借检、`clfmt`、`cldoc`、`cllsp`、`cllift`、`clcheck`、CI 矩阵全量 |
 | M8 | `bench/baseline.toml` 定稿、`gen/frozen/` 冻结示例（含 `*.freeze.toml`）、ASan / UBSan 报告 |
 | M9 | `src/clc` 的 `.cl` 重写版本、自举测试通过记录 |

@@ -27,8 +27,9 @@
 补充说明：
 
 - core 的 `alloc` 三种分配器可互换：`system`（malloc/free）、`arena`（批量释放）、`pool`（定长复用）。`owned` 值的 deallocator 由 `[[drop]]` 绑定唯一确定，禁止跨分配器释放（分配器配对，ADR-013 G4）；arena 来源指针不得存入 `owned` 字段逃逸（B006）。
-- net 的 loop 首期 epoll，接口预留 `io_uring` / `kqueue` 后端位，不承诺时间点。
+- net 的 loop 首期 epoll，接口预留 `io_uring` / `kqueue` 后端位，不承诺时间点。事件循环采用 redis ae 架构（主循环与平台后端文件分离，参考 `link_repos/redis/src/ae*.c`，git 忽略不提交）。
 - `h2` 标注"后续"，不进 M6 验收范围。
+- 参考实现仓库：redis 浅克隆至 `link_repos/redis`（git 忽略，永不提交）；数据结构内置清单与 ae 事件循环 TODO 见 `docs/iter/backlog.md`。
 
 ## 3. 网络框架落点：`libs/net`
 

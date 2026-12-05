@@ -24,6 +24,7 @@ else
            -o -name '*.yml' -o -name '*.sh' \) \
         -not -path './.git/*' -not -path './build/*' \
         -not -path './out/*' -not -path './gen/*' \
+        -not -path './link_repos/*' \
         -not -path './tools/check-secrets.sh' | sed 's|^\./||' || true)
 fi
 

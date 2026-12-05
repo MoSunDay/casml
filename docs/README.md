@@ -10,6 +10,7 @@
 | [compiler/errors.md](compiler/errors.md) | 错误码登记表、诊断格式与号段扩展规则 |
 | [agent-guide.md](agent-guide.md) | 给不了解 casml 的人/AI 的单页速查：标记模型、资源规则、报错修复表 |
 | [iter/m1.md](iter/m1.md) | M1（clc MVP）迭代准备清单：验收逐条、任务分解、约束与自检命令 |
+| [iter/backlog.md](iter/backlog.md) | 迭代待办：TODO-R1 数据结构内置官方库（参考 redis）、TODO-R2 ae 事件循环作 net 后端框架 |
 
 ## 约定
 
