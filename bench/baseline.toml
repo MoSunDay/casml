@@ -1,0 +1,41 @@
+# casml 性能对照基线（plans/04-tooling.md §7.1）。
+# - 本文件字段与 plans/04 §7.1 一致；数值为占位，M8 前由 CI 三次中位数填充。
+# - casml 门禁组 = 默认安全模式（ADR-010 白名单检查全开、-O2、无 -fsanitize），见 §7.2/§7.3；
+#   上限参考组（casml-unchecked / .asm kernels）不计门禁、不入本表。
+# - [toolchain].rustc 与 .github/workflows/ci.yml 安装版本一致，升级走单独 PR。
+
+# 工具链版本固定；任何升级需单独 PR 并重跑全量基准
+[toolchain]
+gcc   = "13.2.0"
+clang = "17.0.6"
+rustc = "1.78.0"
+
+[case.memcpy]
+kind  = "loop"
+unit  = "ns/iter"
+rust  = 12.4
+c     = 11.9
+
+[case.echo]
+kind  = "http"
+unit  = "req/s"
+rust  = 185000
+c     = 191000
+casml = 188000
+
+[case.json]
+kind  = "json 解析"        # 应用级用例
+unit  = "ms"
+rust  = 0.0
+c     = 0.0
+
+[case.alloc]
+kind  = "alloc 密集"
+unit  = "ns/iter"
+rust  = 0.0
+c     = 0.0
+
+# 体积 / 启动指标：随 bench 报告输出，暂不入门禁
+[metrics]
+text_bytes = 0       # .text 体积（字节）
+startup_ms = 0.0     # 冷启动（毫秒）

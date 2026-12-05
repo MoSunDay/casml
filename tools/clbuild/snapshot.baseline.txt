@@ -1,0 +1,2 @@
+cc -std=c11 -O2 -c build/audit/tier/direct.c -o build/audit/tier/direct.o
+cc -std=c11 -O2 -c build/audit/manual/direct.c -o build/audit/manual/direct.o
