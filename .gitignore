@@ -1,0 +1,12 @@
+# 构建产物
+build/
+out/
+
+# gen/ 为冻结产物目录：默认忽略，按需 git add -f 提交
+gen/
+
+*.o
+a.out
+.env
+*.pem
+*.key
