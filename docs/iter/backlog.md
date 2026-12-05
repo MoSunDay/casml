@@ -105,6 +105,18 @@ owned Msg *m = sched::recv(ch);
 - 落点：`libs/sched/`（目录按模块拆分：GMP 调度内核热路径 `.c` + `.cl` 安全封装；单文件 ≤400 行；禁 class 纯函数式）。
 - 验收（并入 M7 对应里程碑）：`examples/channels` 全过（spawn/send/recv/close/join + 关闭残留消息逆序释放断言）；百万 G bench（创建/切换/回收）进 `bench/` 对照 `bench/baseline.toml`；LSan 零泄露；shutdown 全量释放（G 栈 mmap、P 结构、Chan 缓冲）；零新关键字回归——词法 718 断言零回归、`keyword_compat.cl` 不动。
 
+## TODO-S1 · agent 极简 skill——casml 用法入口（.agents/）
+
+- 状态：待开工（docs-only 小项，不占 B1–B9 批次；可与 R3-2 并行）
+- 动机：权威用法文档已齐（速查 `docs/agent-guide.md`、规范 `plans/01-language.md`、错误码 `docs/compiler/errors.md`、示例 `examples/`），但 agent 冷启动不知道该读哪份；按 Agent Skills 约定放极简入口，进仓库即知“这门语言怎么用、权威在哪”。
+- 落点：`.agents/skills/casml/SKILL.md`（目录随本任务新建并提交；`.gitignore` 未忽略 `.agents`，可直接提交）。
+- 形态（极简硬约束：正文 ≤60 行、只指针不复制正文，防与权威文档双份漂移）：
+  - frontmatter 仅 `name` + `description` 两个字段（description 写清触发条件：写/改/审 `.cl` 或看 clc 报错时加载）；
+  - 一句话模型 + 最小示例（照 `examples/hello.cl`）；
+  - 常用命令 3 条：`make build` → `compiler/clc/build/clc check <file>` → `make ci`；报错先查 `docs/compiler/errors.md`；
+  - 指针表：`plans/01-language.md`、`docs/agent-guide.md`、`docs/compiler/errors.md`、`examples/`。
+- 验收：① SKILL.md ≤60 行、secrets 扫描绿、指针目标全部存在；② 冷启动自测——仅凭 SKILL.md 完成 `clc check examples/hello.cl` 得 `ok:`；③ `make ci` 全绿、`git diff <基线>..HEAD -- compiler/` 为空（docs-only 不碰编译器）。
+
 ## 3. 已完成
 
 （暂无）
