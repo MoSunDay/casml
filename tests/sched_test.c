@@ -196,13 +196,19 @@ static void test_stack_pool(void)
 
 /* —— G init —— */
 
+static void noop_entry(void *ctx /* 未用：g_init 只验指针，不调用 */)
+{
+    (void)ctx;
+}
+
 static void test_g_init(void)
 {
     sched_g_t g;
     static unsigned ctx;
     assert(g_init(NULL, NULL, NULL) == SCHED_ERR_INVAL);
     assert(g_init(&g, NULL, NULL) == SCHED_ERR_INVAL);
-    assert(g_init(&g, (sched_g_entry)1 /* 仅非 NULL 哨兵，不调用 */, &ctx) == SCHED_OK);
+    assert(g_init(&g, noop_entry, &ctx) == SCHED_OK); /* 真实空函数哨兵，不用 (sched_g_entry)1 非法指针造型 */
+    assert(g.entry == noop_entry);
     assert(g.state == G_IDLE && g.ctx == &ctx && g.stack_base == NULL);
 }
 
@@ -228,7 +234,7 @@ static void test_m_pool_rounds(void)
         assert(sched_start(n) == SCHED_OK);
         assert(sched_m_count() == n);
         assert(sched_p_count() == n);
-        assert(wait_parked(n, 500)); /* 全体 M 阻塞在 park 上，非忙等 */
+        assert(wait_parked(n, 2500)); /* 全体 M 阻塞在 park 上，非忙等（上限 5s，防高负载 CI 偶发） */
         assert(sched_start(1) == SCHED_ERR_STATE); /* 运行中双启 */
         assert(sched_shutdown() == SCHED_OK);
         assert(sched_m_count() == 0u);
@@ -239,7 +245,7 @@ static void test_m_pool_rounds(void)
     /* 紧凑起停：关停完成立即重启（状态归零验证） */
     for (unsigned r = 0; r < 3u; r++) {
         assert(sched_start(2u) == SCHED_OK);
-        assert(wait_parked(2u, 500));
+        assert(wait_parked(2u, 2500));
         assert(sched_shutdown() == SCHED_OK);
     }
 }

@@ -35,11 +35,14 @@ typedef struct sched_m {
  * 启动 nprocs 个 M，并静态绑定 nprocs 个 P（p_init）。
  * 返回：SCHED_OK；SCHED_ERR_INVAL（0 或超过上限）；SCHED_ERR_STATE（已在运行）；
  *       SCHED_ERR_THREAD（线程创建失败，已回收已创建部分并还原状态）。
+ * 串行契约：本函数返回（成功或失败）之前不得调用 sched_shutdown——生命周期 CAS 只
+ *           串行化所有权迁移，start∥shutdown 并发不互斥（详见 m.c SAFETY 块）。
  */
 int sched_start(unsigned nprocs);
 
 /* 关停并全量 join：逐 M post 唤醒 → join 全部 → sem_destroy + p_destroy 全部。
- * 返回：SCHED_OK；SCHED_ERR_STATE（未启动或已在关停）。残留线程数恒为 0。 */
+ * 返回：SCHED_OK；SCHED_ERR_STATE（未启动或已在关停）。残留线程数恒为 0。
+ * 串行契约：不得与 sched_start 并发调用，须等其返回后再关停（详见 m.c SAFETY 块）。 */
 int sched_shutdown(void);
 
 /* 只读快照（无锁读：各自为 _Atomic 单字）。 */

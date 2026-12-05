@@ -3,7 +3,13 @@
 // 并发契约（谁写谁读、什么序）：
 // - started / shutdown 用 CAS 独占迁移所有权：started 只经 compare_exchange 强制迁移
 //   （0→1 独占启动权、1→0 独占关停权），CAS 失败即 SCHED_ERR_STATE；同一时刻至多一个
-//   启动者或关停者持有池，sched_start / sched_shutdown 的其余池内读写因此互斥。
+//   启动者或关停者持有生命周期所有权。注意该 CAS 只串行化“所有权迁移”本身，并不使
+//   sched_start 与 sched_shutdown 互斥：start 全程持 started=1 初始化池，并发 shutdown
+//   的 1→0 可在其初始化中途胜出，两边的池内读写将交叠。因此池内其余读写的互斥性来自
+//   下述串行调用契约（调用方义务），而非 CAS 本身。
+// - 串行调用契约：sched_start 返回（成功或失败）之前不得调用 sched_shutdown；
+//   sched_shutdown 返回之前不得再次 sched_start。遵守契约时同一时刻至多一个调用方触碰
+//   池内状态；违反契约属未定义行为，库侧不承诺回收完整性。
 // - count / parked 是原子计数：count 只由所有者写（启动完成置 nprocs，回收归 0）；
 //   parked 由各 M 在 park 前加一、醒来后减一；三个 getter 只做 acquire 读快照。
 // - 关停序：shutdown 置 1（release）先于逐 M sem_post；M 醒来后以 acquire 复读 shutdown。

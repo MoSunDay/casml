@@ -86,7 +86,8 @@ make -C libs/sched CC="$CC"
 echo "== libs/sched unit tests (ASan+LSan) =="
 "$CC" $CFLAGS -fsanitize=address -fsanitize=leak -Ilibs/sched \
     -o build/sched_test tests/sched_test.c build/libsched.a -lpthread
-ASAN_OPTIONS=detect_leaks=1 ./build/sched_test
+# timeout 120（秒）：起停/压测回归若挂死，以 124 显式红而非卡死 CI。
+ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_test
 
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
