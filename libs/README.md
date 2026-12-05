@@ -1,0 +1,23 @@
+# libs —— 规划中的标准库
+
+M0 仅骨架：本目录暂无代码，下表为目标清单（里程碑定义见 plans/06）。
+
+| 库 | 一句话 | 目标里程碑 |
+|----|--------|-----------|
+| `core` | alloc（system/arena/pool）、mem、str、fmt、result/option、panic、sync、time、bits | M3 |
+| `collections` | vec、map（开放寻址）、ringbuf、smallvec | M6 |
+| `io` | file、bufreader/bufwriter、poll 抽象 | M6 |
+| `net` | loop（epoll → io_uring/kqueue）、tcp/udp、dns、http/1.1、ws、tls 绑定（示例仅使用 127.0.0.1） | M6 |
+| `log` | 结构化日志 | M6 |
+| `json` | JSON 编解码 | M6 |
+| `cli` | 命令行参数解析 | M6 |
+| `test` | 测试框架（纯函数风格）、compile-fail 支持 | M6（compile-fail 框架本体在 M2） |
+| `kernels` | memcpy/memcmp/crc32c/utf8 校验等 `.asm` + `.cl` 封装 | M5 |
+| `bindings` | 第三方 C 库绑定约定（每绑定 ≤400 行；.c 边界模块头部 `// SAFETY:` 不变式，ADR-012） | M4+ |
+
+里程碑编号以 `plans/06` 为准；上表与 `plans/05` §2 库总表保持同步。
+
+## 原则
+
+- 一切库都以 C ABI 可用为目标；能绑定现有 C 库就不手写替代品。
+- 库的公开 API 属于兼容性契约，变更需走 ADR（见 plans/07-adr）。
