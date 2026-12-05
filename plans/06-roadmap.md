@@ -8,8 +8,8 @@
 | 里程碑 | 内容 | 验收标准 |
 |---|---|---|
 | M0 | 脚手架 | plans/docs 落盘；骨架目录；CI 空跑 |
-| M1 | clc MVP | C 子集解析+类型检查+CGen；hello/struct/import 运行；clbuild 混编 .cl+.c；上下文关键字 4 词按 01 §1 第 2 条落地（parser 禁全局保留字）；双向兜底硬条件：标识符优先 + 无声明回退关键字（compile-pass 同时覆盖 C 的 `x = move(y)` 与 casml 的语句起始 `move(b);`）；raw 解引用拒绝（E101）；使用未定值报错（E102） |
-| M2 | 借检 v0；drop 全路径 / 跳转约束 / extern 默认契约 | 词法区域 loan 检查；use-after-move/冲突借用报错；compile-fail 框架；drop 全路径 exactly-once（return/break/continue/临时值）；goto/switch 跳转约束（B003）；static 禁持 owned（B004）；回调 'static 期限（B005）；arena 逃逸（B006）；extern 默认最严契约检查；逃逸通道封堵（E103）；聚合禁令（E104/E105）；LSan 零泄露 |
+| M1 | clc MVP | C 子集解析+类型检查+CGen；hello/struct/import 运行；clbuild 混编 .cl+.c；上下文关键字 4 词按 01 §1 第 2 条落地（parser 禁全局保留字）；双向兜底硬条件：标识符优先 + 无声明回退关键字（compile-pass 同时覆盖 C 的 `x = move(y)` 与 casml 的语句起始 `move(b);`）；raw 解引用拒绝（E101）；使用未定值报错（E102）；未标记指针来源拒绝（E107：返回指针的 extern 仅 bindings 内声明/包装） |
+| M2 | 借检 v0；drop 全路径 / 跳转约束 / extern 默认契约 | 词法区域 loan 检查；use-after-move/冲突借用报错；compile-fail 框架；drop 全路径 exactly-once（return/break/continue/临时值）；goto/switch 跳转约束（B003）；static 禁持 owned（B004）；回调 'static 期限（B005）；arena 逃逸（B006）；extern 默认最严契约检查；逃逸通道封堵（E103）；聚合禁令（E104/E105）；借用逃逸（B008）；LSan 零泄露 |
 | M3 | 类型系统 | 泛型单态化、enum+match 穷尽、owned/drop；core v0；[[drop(fn)]] 绑定与 drop glue 直接调用（无 vtable）；聚合 glue 递归（struct 字段/数组元素逆序）；[[must_use]]（E106） |
 | M4 | C 互操作 | 头文件导入（cc -E）、extern 生命周期契约（[[retain]]/[[borrowed]]/[[nullable]]/[[noalias]]，违规 B007）、[[export]] 生成头、.cl+.c 混链 |
 | M5 | ASM 互操作 | kernels + 三语言混编示例；SysV ABI 文档；tier 迁移演练：同一模块 .cl / --emit-c 冻结 C / .asm 内核三形态共存构建、差分一致 |
@@ -115,8 +115,8 @@ M0 ── M1 ── M2 ── M3 ── M4 ── M5 ── M6 ── M7 ── 
 | 里程碑 | 证据形式（必须可执行 / 可查看） |
 |---|---|
 | M0 | `make ci` 空跑成功；`plans/` `docs/` 文件存在；`tools/check-secrets.sh` 可执行并返回 0 |
-| M1 | `examples/hello` `examples/struct` 运行输出正确；`examples/mixed` 由 clbuild 混编链接成功；keyword 双向兜底 + E101/E102 compile-fail 通过 |
-| M2 | compile-fail 中 use-after-move / 冲突借用用例均以预期诊断码失败；drop 全路径 + B003–B006/E103–E105 compile-fail + LSan 零报告 |
+| M1 | `examples/hello` `examples/struct` 运行输出正确；`examples/mixed` 由 clbuild 混编链接成功；keyword 双向兜底 + E101/E102/E107 compile-fail 通过 |
+| M2 | compile-fail 中 use-after-move / 冲突借用用例均以预期诊断码失败；drop 全路径 + B003–B008/E103–E105 compile-fail + LSan 零报告 |
 | M3 | 泛型实例化测试、match 穷尽测试、drop 顺序测试（含 struct 字段/数组元素递归逆序）全过；`libs/core` 单元测试全过；`[[drop]]` 绑定 runtime 测试通过 |
 | M4 | 导入一个真实系统头（如 `<stddef.h>`）并通过类型检查；`gen/*.h` 被 C 消费者成功调用；B007 契约 compile-fail 通过 |
 | M5 | kernels 单元测试 + bench 报告；`docs/abi-sysv.md` 覆盖寄存器传参 / 栈布局 / 对齐；三形态共存构建差分一致 |

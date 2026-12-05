@@ -17,6 +17,7 @@
 | E104 | union 含 owned 字段 | `union U { owned Buf *b; long n; }`——活跃字段不可跟踪，drop 顺序不可判定 | M2 |
 | E105 | 字段部分 move 后父值整体操作 | `move(s.a)` 后对 `s` 整体 move（含赋值/传参/`return`）或取址；父值仅可等待作用域结束 drop 剩余字段（glue 跳过已 move 字段） | M2 |
 | E106 | [[must_use]] 返回值未处理 | `foo();` 丢弃 Result | M3 |
+| E107 | 未标记的指针来源 | 普通 `.cl` 内声明/调用返回指针的 extern，如 `FILE *f = fopen("a", "r");`；资源获取必须经 bindings 层 `owned`/`[[borrowed]]` 标记（G2 唯一提升点，02 §3.1）——**无标记即编译错** | M1 |
 | B001 | 借用冲突 | 唯一借用期间存在共享借用（见 plans/03 §6） | M2 |
 | B002 | use-after-move | move 后读取/再次 move/取址 | M2 |
 | B003 | 控制流跳过/绕过 drop | goto 越过局部 owned 声明；switch 穿越 owned fallthrough | M2 |
@@ -24,6 +25,7 @@
 | B005 | 回调/函数指针期限违规 | 传给 C 的回调捕获栈借用 | M2 |
 | B006 | arena 指针逃逸 | arena 来源指针存入 owned 字段 | M2 |
 | B007 | extern 生命周期契约违规 | 向 [[retain(1)]] 形参传借用值 | M4 |
+| B008 | 借用逃逸 | `int *f(void) { int x; return &x; }` 返回局部地址；借用（取址结果、extern 借用返回值）存入比被借者活得久的容器（static/全局/owned 字段/回调环境） | M2 |
 
 E1xx / B0xx 为计划诊断（号码已预留、尚未实现）；实现落地时含义以本表为准，不得改号。
 
@@ -33,6 +35,7 @@ E1xx / B0xx 为计划诊断（号码已预留、尚未实现）；实现落地�
 - 新增错误只能追加新号码，**禁止复用**已发布（哪怕已废弃）的号码。
 - 诊断格式（前缀 + `error E00n:`）保持稳定，compile-fail 测试依赖错误码断言。
 - message 文本可改进措辞，但错误码与位置语义不变。
+- 诊断必须可教学：每条 E/B 诊断的 message 至少含三要素——一句话规则、最小修复示例（代码）、文档锚点（如 `02` §3.1）；compile-fail 可断言 message 中的规则关键字。目标：不了解 casml 的贡献者/AI 靠报错文本即可学会生命周期规则（速查见 `docs/agent-guide.md`）。
 
 ## 号段扩展规则
 

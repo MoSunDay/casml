@@ -174,7 +174,7 @@ M0 已落地的词法错误码：
 | 阶段 | 前缀/号段 | 示例 | 状态 |
 |---|---|---|---|
 | lex | `E001–E004` | `E001`、`E004` | 已落地 |
-| 前端语义 | `E1xx` | `E101` raw 解引用、`E102` 未定值、`E106` must_use | 规划（E101/E102 M1，E106 M3） |
+| 前端语义 | `E1xx` | `E101` raw 解引用、`E102` 未定值、`E106` must_use、`E107` 未标记指针来源 | 规划（E101/E102 M1，E106 M3） |
 | parse | `P` | `P001` | 规划 |
 | sema | `S` | `S001` | 规划 |
 | borrowck | `B` | `B001`–`B007` | 规划（M2 起，B007 M4） |
@@ -191,7 +191,7 @@ src/foo.cl:10:14: error[B001]: 借用冲突：唯一借用期间存在共享借�
 
 约束：错误码只增不改不删；废弃的错误码保留占位，避免 compile-fail 测试漂移。
 
-B 段错误码登记于 `docs/compiler/errors.md`（B0xx，M2 起）：B001 借用冲突、B002 use-after-move、B003 drop 绕过、B004 static owned、B005 回调期限、B006 arena 逃逸、B007 extern 契约违规（M4）；E 段新增 E101（raw 解引用）、E102（未定值）、E106（must_use）同样以登记表为准，`01` §4.5 的分期表决定各码的启用里程碑。
+B 段错误码登记于 `docs/compiler/errors.md`（B0xx，M2 起）：B001 借用冲突、B002 use-after-move、B003 drop 绕过、B004 static owned、B005 回调期限、B006 arena 逃逸、B007 extern 契约违规（M4）、B008 借用逃逸；E 段新增 E101（raw 解引用）、E102（未定值）、E106（must_use）、E107（未标记指针来源）同样以登记表为准，`01` §4.5 的分期表决定各码的启用里程碑。
 
 ## 7. 测试
 
@@ -220,7 +220,7 @@ $ ./build/runtime_tests
 
 - **drop exactly-once × 控制流矩阵**：每行构造 owned 值并以析构计数器核对"恰好释放一次、声明逆序"，覆盖顺序、分支、循环、`break`、`continue`、`return`、`goto` 合法跳转、`switch` fallthrough 合法路径；含 `move` 后不 drop、表达式临时值结束即 drop、`[[drop(fn)]]` 绑定的 C 资源（fd/句柄计数归零）。
 - **LSan**：ASan 运行默认开启 LSan（`-fsanitize=address` 自带，Linux），所有 runtime 测试**零泄露报告**；`tests/runtime/` 中析构计数与 LSan 双重判定。
-- **compile-fail 集清单**：B001–B007、E101–E106 各 ≥1 用例（`tests/borrowck/`、`tests/compile-fail/`），头部标注 `// expect: B00x`；M2 先落 B001–B006/E101–E105，M3 补 E106，M4 补 B007。
+- **compile-fail 集清单**：B001–B008、E101–E107 各 ≥1 用例（`tests/borrowck/`、`tests/compile-fail/`），头部标注 `// expect: B00x`；M1 落 E101/E102/E107，M2 先落 B001–B008/E103–E105，M3 补 E106，M4 补 B007。
 - **差分测试与 ASan/UBSan**：沿用上节三套测试的口径，不因新增矩阵而放宽。
 
 ## 8. 编译速度
