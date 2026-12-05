@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+#
+# M0 测试入口：构建 clc、运行词法单测、运行 clc check 正/负例、凭证扫描。
+# 全部通过时打印 "ALL TESTS PASSED"。
+#
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+CC="${CC:-cc}"
+CFLAGS="-std=c11 -pedantic -Wall -Wextra -Werror -O2 -g"
+
+echo "== make -C compiler/clc =="
+make -C compiler/clc CC="$CC"
+
+echo "== build and run tests/lex_test =="
+mkdir -p build
+LEX_SRCS="$(find compiler/clc/src -name '*.c' ! -path '*/driver/*') $(find runtime -name '*.c')"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS -Icompiler/clc/src -Iruntime -o build/lex_test tests/lex_test.c $LEX_SRCS
+./build/lex_test
+
+echo "== clc check examples/hello.cl (expect ok:) =="
+out="$(./compiler/clc/build/clc check examples/hello.cl)" || {
+    echo "FAIL: clc check examples/hello.cl exited nonzero" >&2
+    exit 1
+}
+case "$out" in
+    *ok:*) echo "$out" ;;
+    *) echo "FAIL: expected 'ok:' in output, got: $out" >&2; exit 1 ;;
+esac
+
+echo "== clc check tests/cases/bad_comment.cl (expect E001) =="
+err="$(./compiler/clc/build/clc check tests/cases/bad_comment.cl 2>&1 >/dev/null)" && status=0 || status=$?
+if [ "$status" -ne 1 ]; then
+    echo "FAIL: expected exit 1, got $status" >&2
+    exit 1
+fi
+case "$err" in
+    *E001*) echo "$err" ;;
+    *) echo "FAIL: expected E001 on stderr, got: $err" >&2; exit 1 ;;
+esac
+
+echo "== clc check tests/cases/keyword_compat.cl (expect ok:) =="
+out="$(./compiler/clc/build/clc check tests/cases/keyword_compat.cl)" || {
+    echo "FAIL: clc check tests/cases/keyword_compat.cl exited nonzero" >&2
+    exit 1
+}
+case "$out" in
+    *ok:*) echo "$out" ;;
+    *) echo "FAIL: expected 'ok:' in output, got: $out" >&2; exit 1 ;;
+esac
+
+echo "== clc check tests/cases/bad_escape.cl (expect E004) =="
+err="$(./compiler/clc/build/clc check tests/cases/bad_escape.cl 2>&1 >/dev/null)" && status=0 || status=$?
+if [ "$status" -ne 1 ]; then
+    echo "FAIL: expected exit 1, got $status" >&2
+    exit 1
+fi
+case "$err" in
+    *E004*) echo "$err" ;;
+    *) echo "FAIL: expected E004 on stderr, got: $err" >&2; exit 1 ;;
+esac
+
+echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
+"$ROOT/tools/clbuild/clbuild.sh" --verbose audit
+
+echo "== secrets scan =="
+./tools/check-secrets.sh
+
+echo "ALL TESTS PASSED"
