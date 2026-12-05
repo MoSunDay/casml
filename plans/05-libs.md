@@ -20,6 +20,7 @@
 | collections | vec、map(开放寻址)、ringbuf、smallvec | M6 |
 | io | file、bufreader/bufwriter、poll 抽象 | M6 |
 | net | loop(epoll→io_uring/kqueue)、tcp/udp、dns、http/1.1、ws、h2(后续)、tls 绑定 | M6 |
+| sched | 用户轻量进程（GMP 调度、channel；纯库 API 零新关键字，写法类似 Java 虚拟线程）；依赖 libc，运行时参考 Go | M7+（ADR 先行） |
 | log / json / cli / test | 结构化日志、JSON、参数解析、测试框架（纯函数风格） | M6 |
 | kernels | memcpy/memcmp/crc32c/utf8 校验等 `.asm` + `.cl` 封装 | M5 |
 | bindings/ | 第三方 C 库绑定约定（每绑定 ≤400 行；.c 边界模块头部 `// SAFETY:` 不变式，ADR-012） | M4+ |
@@ -30,6 +31,7 @@
 - net 的 loop 首期 epoll，接口预留 `io_uring` / `kqueue` 后端位，不承诺时间点。事件循环采用 redis ae 架构（主循环与平台后端文件分离，参考 `link_repos/redis/src/ae*.c`，git 忽略不提交）。
 - `h2` 标注"后续"，不进 M6 验收范围。
 - 参考实现仓库：redis 浅克隆至 `link_repos/redis`（git 忽略，永不提交）；数据结构内置清单与 ae 事件循环 TODO 见 `docs/iter/backlog.md`。
+- sched 零新关键字铁律（GMP 运行时与 channel 全为纯库 API，`owned`/`move`/`import`/`raw` 4 词集合与词法/语法不动）及批次编排见 `docs/iter/backlog.md` TODO-R3 与 `docs/iter/batches.md`。
 
 ## 3. 网络框架落点：`libs/net`
 

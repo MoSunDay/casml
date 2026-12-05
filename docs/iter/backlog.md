@@ -45,6 +45,66 @@ casml 化改造点：fd 与注册句柄经 bindings `owned` 包装（G2，绕过
 - 落点：`libs/net/src/loop.cl`（`.cl` 安全封装）+ 热路径 `.c`/`.asm` 内核（epoll syscall 薄封装）；tcp/udp/http1.1/ws 全部构建在 L1 之上（05 §3 三层图）。
 - 验收（并入 M6）：`examples/echo` 基于 L1 loop 完成压测出基线；HTTP/1.1 解析测试全过；epoll 后端必选，kqueue/io_uring 靠接口位可切换。
 
+## TODO-R3 · 用户轻量进程 sched——运行时参考 Go GMP，语法零新增，纯库 API（写法类似 Java 虚拟线程）
+
+- 状态：待开工（M7+，ADR 先行；批次编排见 `docs/iter/batches.md`）
+- 参考位置：**运行时模型**参考 Go（GMP 调度、本地队列、work-stealing、netpoller），只借鉴设计不拷码（同 §1 纪律；如需对照可 `git clone --depth 1 https://github.com/golang/go link_repos/go`，git 忽略永不提交）；**写法形态**对照 Java 虚拟线程 `Thread.ofVirtual().start(task)`（零新关键字的 "new threading" 纯 API 写法）。
+
+### 铁律：零新关键字（硬约束）
+
+- **不新增任何关键字**：调度/线程/channel 全部是普通函数调用 + owned 句柄；`sched`/`Thread`/`Chan` 都是库符号，不是语法。
+- **4 词铁律不破**：`owned`/`move`/`import`/`raw` 集合不动，词法与语法不动；send 处的 `move` 是既有 4 词之一，不是新语法。
+
+```c
+// 全部是库 API，没有任何新关键字——与 Java Thread.ofVirtual().start(task) 同形态
+import sched;
+
+int worker(void *ctx) { /* ... */ return 0; }
+
+int main(void) {
+    owned sched::Thread *t = sched::spawn(worker, ctx);   // new 一个轻量线程
+    int rc = sched::join(t);                              // join 消耗句柄
+    return 0;
+}
+```
+
+```c
+// channel 同样是 API：owned Chan 句柄 + 函数调用；"send 即 move" 由 owned 形参自动成立，无需新语法
+owned sched::Chan *ch = sched::chan_new(sizeof(Msg), 64);
+sched::send(ch, move(msg));      // move 是既有 4 词之一，不是新语法
+owned Msg *m = sched::recv(ch);
+```
+
+### 三方对照（语法糖不抄，只抄纯 API 形态）
+
+| 能力 | Go（语法糖，不抄） | Java（纯 API，抄形态） | casml sched（纯库 API） |
+|---|---|---|---|
+| 起轻量线程 | `go f()` | `Thread.ofVirtual().start(task)` | `owned sched::Thread *t = sched::spawn(worker, ctx);` |
+| 收尾 | 隐式结束 | `t.join()` | `sched::join(t);`（join 消耗 owned 句柄） |
+| 发送 | `ch <- v` | — | `sched::send(ch, move(msg));`（send 即 move） |
+| 接收 | `v := <-ch` | — | `owned Msg *m = sched::recv(ch);` |
+
+### 运行时模型（GMP）
+
+- **G/M/P**：G 为轻量执行体（`sched::Thread` 句柄背后的调度状态）；M 为 pthread 内核线程；P 为逻辑处理器，持本地队列与 G 栈复用池。
+- **本地队列 + work-stealing**：调度循环优先跑 P 本地队列，空则按序兜底——全局队列 → 随机受害者偷一半 → netpoller 就绪任务。
+- **netpoller 挂 R2**：阻塞 IO 挂 TODO-R2 的 `libs/net` L1 ae 事件循环，不另起事件循环。
+- **依赖 libc 纪律**：只用 pthread / epoll / ucontext / mmap（MAP_STACK）/ clock_gettime 等 libc 封装，禁裸 syscall；`.c` 边界模块头部 `// SAFETY:` 不变式（ADR-012）。
+
+### 生命周期设计
+
+- `Thread`/`Chan` 句柄 owned 化：`[[drop(fn)]]` 绑定唯一释放路径；`join` 消耗 Thread 句柄，`close` 消耗 Chan 句柄。
+- channel 关闭：残留消息按入队**逆序**跑 drop glue 后释放缓冲（对齐 drop 逆序纪律）。
+- send 即 move：所有权随 `move(msg)` 移交 channel，借检静态排除 use-after-send 竞争。
+
+### M7 NLL 必答风险（ADR 必答）
+
+- **跨 yield 借用**：G 挂起期间借用仍活跃 → yield 点视为借用屏障；保守版 = yield 时要求无活跃借用（新增错误码 B009 登记，契约先于实现，见批次 B009/flush 补丁）。
+- **ctx 'static**：spawn/回调 ctx 期限 'static（对齐 B005 回调期限），栈上局部不得逃逸进 G。
+
+- 落点：`libs/sched/`（目录按模块拆分：GMP 调度内核热路径 `.c` + `.cl` 安全封装；单文件 ≤400 行；禁 class 纯函数式）。
+- 验收（并入 M7 对应里程碑）：`examples/channels` 全过（spawn/send/recv/close/join + 关闭残留消息逆序释放断言）；百万 G bench（创建/切换/回收）进 `bench/` 对照 `bench/baseline.toml`；LSan 零泄露；shutdown 全量释放（G 栈 mmap、P 结构、Chan 缓冲）；零新关键字回归——词法 718 断言零回归、`keyword_compat.cl` 不动。
+
 ## 3. 已完成
 
 （暂无）
