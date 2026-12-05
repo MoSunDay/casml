@@ -63,6 +63,26 @@ case "$err" in
     *) echo "FAIL: expected E004 on stderr, got: $err" >&2; exit 1 ;;
 esac
 
+echo "== libs/sched: dependency discipline machine check (expect green) =="
+"$ROOT/tools/check-sched-deps.sh"
+
+echo "== libs/sched: dependency machine check red fixture (expect red) =="
+BADDIR="$(mktemp -d)"
+printf '#include <sys/syscall.h>\nint bad_fixture(int x) { return syscall(999, x); }\n' > "$BADDIR/bad.h"
+err="$(CHECK_SCHED_DEPS_EXTRA="$BADDIR" "$ROOT/tools/check-sched-deps.sh" 2>&1)" && status=0 || status=$?
+rm -rf "$BADDIR"
+if [ "$status" -eq 0 ]; then
+    echo "FAIL: dependency checker accepted syscall fixture" >&2
+    exit 1
+fi
+case "$err" in
+    *syscall*) echo "$err" | head -n 1 ;;
+    *) echo "FAIL: unexpected checker output: $err" >&2; exit 1 ;;
+esac
+
+echo "== libs/sched build =="
+make -C libs/sched CC="$CC"
+
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
 
