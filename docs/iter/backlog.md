@@ -47,7 +47,7 @@ casml 化改造点：fd 与注册句柄经 bindings `owned` 包装（G2，绕过
 
 ## TODO-R3 · 用户轻量进程 sched——运行时参考 Go GMP，语法零新增，纯库 API（写法类似 Java 虚拟线程）
 
-- 状态：待开工（M7+，ADR 先行；批次编排与迭代分配见 `docs/iter/batches.md`，首个迭代落地规划见 `docs/iter/r3-1.md`）
+- 状态：B1–B2 已落地（R3-1 完成，2026-12-05：`libs/sched/` 骨架与依赖机检、G/M/P 结构体、无锁 runq、M 池零锁零自旋起停；迭代分配见 `docs/iter/batches.md` §2，落地规划见 `docs/iter/r3-1.md`；后续迭代待开工，M7+ ADR 先行）
 - 参考位置：**运行时模型**参考 Go（GMP 调度、本地队列、work-stealing、netpoller），只借鉴设计不拷码（同 §1 纪律；如需对照可 `git clone --depth 1 https://github.com/golang/go link_repos/go`，git 忽略永不提交）；**写法形态**对照 Java 虚拟线程 `Thread.ofVirtual().start(task)`（零新关键字的 "new threading" 纯 API 写法）。
 
 ### 铁律：零新关键字（硬约束）

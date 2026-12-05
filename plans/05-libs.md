@@ -20,7 +20,7 @@
 | collections | vec、map(开放寻址)、ringbuf、smallvec | M6 |
 | io | file、bufreader/bufwriter、poll 抽象 | M6 |
 | net | loop(epoll→io_uring/kqueue)、tcp/udp、dns、http/1.1、ws、h2(后续)、tls 绑定 | M6 |
-| sched | 用户轻量进程（GMP 调度、channel；纯库 API 零新关键字，写法类似 Java 虚拟线程）；依赖 libc，运行时参考 Go | M7+（ADR 先行） |
+| sched | 用户轻量进程（GMP 调度、channel；纯库 API 零新关键字，写法类似 Java 虚拟线程）；依赖 libc，运行时参考 Go | M7+（ADR 先行；B1–B2 已落地 R3-1：`libs/sched/` 无锁 runq、M 池零锁零自旋） |
 | log / json / cli / test | 结构化日志、JSON、参数解析、测试框架（纯函数风格） | M6 |
 | kernels | memcpy/memcmp/crc32c/utf8 校验等 `.asm` + `.cl` 封装 | M5 |
 | bindings/ | 第三方 C 库绑定约定（每绑定 ≤400 行；.c 边界模块头部 `// SAFETY:` 不变式，ADR-012） | M4+ |
