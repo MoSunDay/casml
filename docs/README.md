@@ -10,7 +10,7 @@
 | [compiler/errors.md](compiler/errors.md) | 错误码登记表、诊断格式与号段扩展规则 |
 | [agent-guide.md](agent-guide.md) | 给不了解 casml 的人/AI 的单页速查：标记模型、资源规则、报错修复表 |
 | [iter/m1.md](iter/m1.md) | M1（clc MVP）迭代准备清单：验收逐条、任务分解、约束与自检命令 |
-| [iter/backlog.md](iter/backlog.md) | 迭代待办：TODO-R1 数据结构内置官方库（参考 redis）、TODO-R2 ae 事件循环作 net 后端框架、TODO-R3 用户轻量进程 sched（GMP、零新关键字纯库 API）、TODO-S1 agent 极简 skill（.agents/ 下 casml 用法入口） |
+| [iter/backlog.md](iter/backlog.md) | 迭代待办：TODO-R1 数据结构内置官方库（参考 redis）、TODO-R2 ae 事件循环作 net 后端框架、TODO-R3 用户轻量进程 sched（GMP、零新关键字纯库 API）、TODO-S1 agent 极简 skill（已完成——.agents/skills/casml/SKILL.md） |
 | [iter/batches.md](iter/batches.md) | TODO-R3 批次编排：B1–B9 批次总表、R3-1 – R3-5 迭代表、B6 ADR 先行检查项（零新关键字/4 词不动）、B009/flush 补丁、验收与提交流程 |
 | [iter/r3-1.md](iter/r3-1.md) | R3 迭代一（B1 骨架 + B2 M/P 启动）落地规划：验收清单、任务分解 T1–T7、约束与自检命令 |
 | [iter/r3-2.md](iter/r3-2.md) | R3 迭代二（B3 调度循环 + B4 work-stealing + B5 ucontext）落地规划：验收清单、任务分解 T1–T8、约束与自检命令 |
