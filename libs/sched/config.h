@@ -32,7 +32,8 @@ enum {
     SCHED_ERR_INVAL = -1,/* 参数非法（NULL/越界） */
     SCHED_ERR_STATE = -2,/* 状态机不允许该操作（重复启动等） */
     SCHED_ERR_THREAD = -3,/* 线程创建失败（已做部分回收） */
-    SCHED_ERR_SYS = -4   /* mmap/munmap 等系统调用失败 */
+    SCHED_ERR_SYS = -4,  /* mmap/munmap 等系统调用失败 */
+    SCHED_ERR_FULL = -5   /* 队满专用（runq / 全局队列）：容量已满而非状态机不允许，区别于 SCHED_ERR_STATE */
 };
 
 /* —— 布局不变式（编译期锁定，破坏即编译失败）—— */

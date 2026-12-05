@@ -3,6 +3,7 @@
 /*
  * libs/sched 单元测试（R3-1/T6）。在 ASan+LSan 下运行（见 tests/run.sh）：
  *   - runq：无锁 SPSC 环满/空/环绕边界 + 并发压力顺序断言 + 单线程 ns/op 参考值
+ *     （多消费者 pop / steal_half 并发测试见 tests/sched_runq_test.c，R3-2/T1）
  *   - G 栈池：mmap 配对、LIFO 复用、destroy 归零
  *   - M 池：多轮起停、parked 断言（零忙等的可观测证据）、全量 join 零残留
  * 编译期断言（_Static_assert）已随头文件生效，此处不重复。
@@ -46,7 +47,7 @@ static void test_runq_edges(void)
         assert(runq_push(&q, &g_slots[i]) == SCHED_OK);
         assert(runq_len(&q) == i + 1u);
     }
-    assert(runq_push(&q, &g_slots[0]) == SCHED_ERR_STATE); /* 满推 */
+    assert(runq_push(&q, &g_slots[0]) == SCHED_ERR_FULL); /* 满推：队满专用码（R3-1 评审 TODO-2） */
     assert(runq_len(&q) == SCHED_MAX_RUNQ_PER_P);
 
     for (unsigned i = 0; i < SCHED_MAX_RUNQ_PER_P; i++) {
