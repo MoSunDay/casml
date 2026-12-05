@@ -1,7 +1,7 @@
 # TODO-R3 批次编排——sched 用户轻量进程（GMP）
 
 > 文档编号：docs/iter/batches　状态：待开工（M7+，ADR 先行）　上游：`docs/iter/backlog.md` TODO-R3（铁律：零新关键字）、`plans/05` 库总表 sched 行
-> 本文只做批次编排与检查项；运行时模型细则在 B6 的 ADR 过审后回写本文与 `plans/05`。
+> 本文只做批次编排与检查项；迭代分配（R3-1 – R3-5）见 §2，首个迭代落地规划见 `docs/iter/r3-1.md`；运行时模型细则在 B6 的 ADR 过审后回写本文与 `plans/05`。
 
 ## 1. 批次总表（B1–B9）
 
@@ -17,7 +17,26 @@
 | B8 | netpoller 落地：阻塞 IO 挂 `libs/net` L1 事件循环（挂起/唤醒 G），epoll 就绪 → G 就绪队列 | B6（联调依赖 TODO-R2） | 否 |
 | B9 | B009/flush 补丁：B009 跨 yield 借用错误码登记（契约先于实现，先改 `docs/compiler/errors.md`）+ channel 关闭 flush 语义补丁（关前排空策略与 join 语义对齐） | B7/B8 | 否 |
 
-## 2. B6 详单（ADR 先行批）
+## 2. 迭代分配（R3-1 – R3-5）
+
+迭代 = 一次可验收增量；迭代内批次仍按每批独立 commit 提交，整迭代退出条件全 PASS 才进下一迭代。
+
+| 迭代 | 批次 | 主题 | 入口条件 | 退出条件（验收证据） | 状态 |
+|---|---|---|---|---|---|
+| R3-1 | B1、B2 | 骨架与内核线程：`libs/sched/` 目录与构建、libc 依赖机检、G/M/P 结构体草案、M 池起停、P 状态与 runq | TODO-R3 转进行中；M0 构建资产即可（纯 C 内核，不依赖 clc 管线） | `make ci` 全绿；依赖机检红绿双向验证；M 池起停测试 + LSan 零泄露；`git diff <迭代基线>..HEAD -- compiler/` 为空 | 待开工（落地规划见 `docs/iter/r3-1.md`） |
+| R3-2 | B3、B4、B5 | 最小可运行调度：调度循环、work-stealing、ucontext 切换；spawn/yield/join 最小闭环 | R3-1 退出全 PASS | 并发冒烟（1e5 G 创建/切换/回收）无死锁；work-stealing 压测通过；LSan 零泄露 | 待开工 |
+| R3-3 | B6 | 运行时模型定稿（ADR 先行，零实现代码） | R3-2 退出全 PASS | ADR 过审；§3 B6 详单检查项 4 条全 PASS（含"确认未动 4 词集合与词法/语法"） | 待开工 |
+| R3-4 | B7、B8 | channel 与 netpoller | R3-3 ADR 合入；TODO-R2 net L1 已可联调 | `examples/channels` 全过；netpoller 挂 `libs/net` L1 联调通过 | 待开工 |
+| R3-5 | B9 | B009/flush 补丁与收口 | R3-4 退出全 PASS | B009 登记先行合入；百万 G bench 基线；LSan 零泄露；shutdown 全量释放 | 待开工 |
+
+规则：
+
+- R3-3 是硬门禁，B7–B9 严禁抢跑（对齐 §3 B6 详单"禁止越批"）。
+- 迭代开工时记录基线提交（`git rev-parse HEAD`），完工自检 `git diff <基线>..HEAD -- compiler/` 必须为空。
+- 回退：验收不过 revert 该迭代全部 commit（批次独立 commit 保证可回退），修复后重跑退出条件。
+- 每迭代开工/完工回写本表状态列与 `docs/iter/backlog.md` TODO-R3 状态行。
+
+## 3. B6 详单（ADR 先行批）
 
 B6 动实现之前必须先过 ADR；ADR 覆盖：G/M/P 划分、调度循环、抢占点、netpoller 挂接、channel 所有权生命周期。
 
@@ -28,14 +47,14 @@ ADR 先行检查项（全部 PASS 才进 B7–B9）：
 3. **确认未动 4 词集合与词法/语法**：`owned`/`move`/`import`/`raw` 集合不变，词法与语法零改动；词法 718 断言零回归；`keyword_compat.cl` 不动；`git diff compiler/` 为空——spawn/Thread/Chan/yield/channel 一律是 `libs/sched` 库符号，零新关键字。
 4. 所有权与 drop 顺序确认：Thread/Chan owned 句柄、`join`/`close` 消耗句柄、channel 关闭残留消息逆序释放。
 
-## 3. 编排规则（B1–B5）
+## 4. 编排规则（B1–B5）
 
 - B1 串行先行：骨架与依赖纪律是后续所有批次的地基。
 - B2 落地后 B3 与 B5 并行（队列与上下文切换互不依赖）；B4 在 B3 之后。
 - 联调点：B3 ∩ B5 = yield 在本地队列上的重入（yield 后 G 回到本 P 队尾）；B6 定稿前内部 API 一律视为可变，不对外承诺。
 - 禁止越批：B7–B9 必须等 B6 的 ADR 先行检查项全 PASS。
 
-## 4. 验收与提交流程
+## 5. 验收与提交流程
 
 验收（并入 M7 对应里程碑，全部可执行 / 可查看）：
 

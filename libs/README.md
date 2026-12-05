@@ -8,6 +8,7 @@ M0 仅骨架：本目录暂无代码，下表为目标清单（里程碑定义�
 | `collections` | vec、map（开放寻址）、ringbuf、smallvec | M6 |
 | `io` | file、bufreader/bufwriter、poll 抽象 | M6 |
 | `net` | loop（epoll → io_uring/kqueue）、tcp/udp、dns、http/1.1、ws、tls 绑定（示例仅使用 127.0.0.1） | M6 |
+| `sched` | 用户轻量进程（GMP 调度、channel；纯库 API 零新关键字，写法类似 Java 虚拟线程）；依赖 libc，运行时参考 Go | M7+（ADR 先行） |
 | `log` | 结构化日志 | M6 |
 | `json` | JSON 编解码 | M6 |
 | `cli` | 命令行参数解析 | M6 |
