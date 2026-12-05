@@ -1,7 +1,7 @@
 # TODO-R3 批次编排——sched 用户轻量进程（GMP）
 
 > 文档编号：docs/iter/batches　状态：待开工（M7+，ADR 先行）　上游：`docs/iter/backlog.md` TODO-R3（铁律：零新关键字）、`plans/05` 库总表 sched 行
-> 本文只做批次编排与检查项；迭代分配（R3-1 – R3-5）见 §2，首个迭代落地规划见 `docs/iter/r3-1.md`；运行时模型细则在 B6 的 ADR 过审后回写本文与 `plans/05`。
+> 本文只做批次编排与检查项；迭代分配（R3-1 – R3-5）见 §2，首个迭代落地规划见 `docs/iter/r3-1.md`，R3-2 落地规划见 `docs/iter/r3-2.md`；运行时模型细则在 B6 的 ADR 过审后回写本文与 `plans/05`。
 
 ## 1. 批次总表（B1–B9）
 
