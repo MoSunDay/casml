@@ -24,7 +24,7 @@
 | 迭代 | 批次 | 主题 | 入口条件 | 退出条件（验收证据） | 状态 |
 |---|---|---|---|---|---|
 | R3-1 | B1、B2 | 骨架与内核线程：`libs/sched/` 目录与构建、libc 依赖机检、G/M/P 结构体草案、M 池起停、P 状态与 runq | TODO-R3 转进行中；M0 构建资产即可（纯 C 内核，不依赖 clc 管线） | `make ci` 全绿；依赖机检红绿双向验证；M 池起停测试 + LSan 零泄露；`git diff <迭代基线>..HEAD -- compiler/` 为空 | 已完成（2026-12-05，基线 `3933b83`：`make test` 全绿、机检红绿双向、M 池多轮起停 + runq 并发压测 LSan 零泄露、`compiler/` 零 diff；落地规划见 `docs/iter/r3-1.md`） |
-| R3-2 | B3、B4、B5 | 最小可运行调度：调度循环、work-stealing、ucontext 切换；spawn/yield/join 最小闭环 | R3-1 退出全 PASS | 并发冒烟（1e5 G 创建/切换/回收）无死锁；work-stealing 压测通过；LSan 零泄露 | 待开工 |
+| R3-2 | B3、B4、B5 | 最小可运行调度：调度循环、work-stealing、ucontext 切换；spawn/yield/join 最小闭环 | R3-1 退出全 PASS | 并发冒烟（1e5 G 创建/切换/回收）无死锁；work-stealing 压测通过；LSan 零泄露 | 待开工（落地规划见 docs/iter/r3-2.md） |
 | R3-3 | B6 | 运行时模型定稿（ADR 先行，零实现代码） | R3-2 退出全 PASS | ADR 过审；§3 B6 详单检查项 4 条全 PASS（含"确认未动 4 词集合与词法/语法"） | 待开工 |
 | R3-4 | B7、B8 | channel 与 netpoller | R3-3 ADR 合入；TODO-R2 net L1 已可联调 | `examples/channels` 全过；netpoller 挂 `libs/net` L1 联调通过 | 待开工 |
 | R3-5 | B9 | B009/flush 补丁与收口 | R3-4 退出全 PASS | B009 登记先行合入；百万 G bench 基线；LSan 零泄露；shutdown 全量释放 | 待开工 |
