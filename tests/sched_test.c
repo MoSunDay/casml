@@ -169,11 +169,15 @@ static void test_stack_pool(void)
     assert(p_stack_pool_len(&p) == 0u);
 
     void *s1 = p_stack_get(&p);
+    void *s2;
     assert(s1 != NULL);
     assert(((uintptr_t)s1 & 4095u) == 0u); /* mmap 页对齐 */
     assert(p_stack_put(&p, s1) == SCHED_OK);
     assert(p_stack_pool_len(&p) == 1u);
-    assert(p_stack_get(&p) == s1); /* LIFO 复用同一块 */
+    s2 = p_stack_get(&p);
+    assert(s2 == s1);                       /* LIFO 复用同一块 */
+    assert(p_stack_put(&p, s2) == SCHED_OK); /* 取出即归还（R3-2 泄漏审计 low-1：此前弹出即弃，12 KiB 滞留池外从不 munmap） */
+    assert(p_stack_pool_len(&p) == 1u);
 
     {
         void *held[SCHED_STACK_POOL_MAX + 5u];
@@ -260,6 +264,9 @@ int main(void)
     test_stack_pool();
     test_runq_concurrent();
     test_m_pool_rounds();
+    /* 栈严格配对（R3-2 泄漏审计 low-1）：本用例全部 mmap（栈池用例 + 多轮 M 池的 P 池）都已 munmap。
+     * mmap 泄漏 LSan 不报（只跟 malloc），必须靠 gstack 自身的配对计数把关。 */
+    assert(gstack_live_count() == 0u);
     printf("SCHED TESTS PASSED (stress=%u, m_rounds=7)\n", STRESS_N);
     return 0;
 }
