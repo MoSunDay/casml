@@ -41,12 +41,20 @@ typedef struct sched_m {
  */
 int sched_start(unsigned nprocs);
 
-/* 关停并全量 join：逐 M post 唤醒 → join 全部 → sem_destroy + p_destroy 全部。
- * 返回：SCHED_OK；SCHED_ERR_STATE（未启动或已在关停）。残留线程数恒为 0。
- * 串行契约：不得与 sched_start 并发调用，须等其返回后再关停（详见 m.c SAFETY 块）。 */
+/* 关停并全量回收（R3-2 泄漏审计 med-1 / low-3 / low-4）：
+ *   逐 M post 唤醒 → join 全部 → 孤儿清扫（DEAD 且从未 join 的 G：done 信号量销毁 + 结构归自由表）→ sem_destroy + p_destroy
+ *   全部 → 尾检（g_live_count() 与 sched_globalq_len() 必须为 0）。
+ * 返回：SCHED_OK；SCHED_ERR_STATE（未启动或已在关停；或尾检发现回收后仍有存活 G / 全局队列非空）；
+ *       SCHED_ERR_SYS（join / sem_destroy / munmap 任一步失败——其余回收照常完成，不提前返回，错误聚合上报）。
+ * 残留线程数恒为 0。
+ * 契约（med-1）：(a) 关停自动清扫未 join 的 DEAD G（槽位 + 信号量回收，g_live_count() 归 0——调用方无需在关停前逐个 join）；
+ *   (b) 关停完成后，对旧句柄 sched_join 一律返回 SCHED_ERR_STATE（句柄已随清扫失效；下次 sched_start 后旧句柄属
+ *   use-after-free，仅靠约定禁止）。
+ * 串行契约：不得与 sched_start 并发调用，须等其返回后再关停；不得与 sched_spawn / sched_join 并发（详见 m.c SAFETY 块）。 */
 int sched_shutdown(void);
 /* 关停语义（R3-2/T4）：置位后 M 不再 park，排空三级队列与在飞 G 后才退出；返回时队列为空、
- * 全部 G 已 DEAD（joinable 的 done 已 post，调用方随后 join 立即返回），残留线程数恒为 0。 */
+ * 全部 G 已 DEAD 并已回收（joinable 的 done 已 post 的孤儿由清扫回收；调用方关停后 join 旧句柄得 SCHED_ERR_STATE），
+ * 残留线程数恒为 0。 */
 
 /* 只读快照（无锁读：各自为 _Atomic 单字）。 */
 unsigned sched_m_count(void);        /* 已启动且未关停的 M 数；关停完成后为 0 */
@@ -95,6 +103,14 @@ int sched_m_park(sched_m_t *m, sched_park_recheck_fn recheck, sched_g_t **out_g)
 
 /* 关停请求标志（acquire 快照）：1 = sched_shutdown 已置位，M 进入排空模式、yield 重入队不再唤醒。 */
 int sched_m_shutdown_requested(void);
+
+/*
+ * 关停完成标志（acquire 快照，R3-2 泄漏审计 med-1）：1 = 最近一次 sched_shutdown 的全部回收（M join、孤儿清扫、sem/P 销毁）
+ * 已完成，直至下次 sched_start 清 0。置位期间：sched_join 对任何句柄一律 SCHED_ERR_STATE（DEAD 孤儿已被清扫回收，
+ * 旧句柄不得再触碰可能已复用的槽位）；sched_spawn 一律 SCHED_ERR_STATE（low-4：spawn×shutdown 窗口早退，不分配 G）。
+ * 与 sched_m_shutdown_requested 的分工：后者覆盖"关停已开始、尚未完成"的窗口（count 仍非 0，spawn 不能只看 count）。
+ */
+int sched_m_shutdown_done(void);
 
 /*
  * 在飞 G 计数（关停排空判据）：sched_loop_run 进 switchto 前加一、返回后减一（减一在 yield 重入队之后）。

@@ -13,14 +13,21 @@
 //   G 运行期间的 state 由 M 普通写，睡前读 state 是数据竞争），只对"静默的陈旧句柄"有意义，
 //   并发复用中的句柄属调用方 use-after-free，尽力检出不保证。
 // - 全局队列按需 init：sched_globalq_init 自身 CAS 幂等，重复 init 返回 SCHED_ERR_STATE 视为已就绪。
+// - 关停门（R3-2 泄漏审计 med-1 / low-4）：sched_spawn 入口同时看 sched_m_count()（未启动）、sched_m_shutdown_requested()
+//   （关停已开始但 M 尚未 join 完：count 仍非 0，spawn 不得在此窗口分配 G——否则 G 可能入队到已排空的队列而永久泄漏）
+//   与 sched_m_shutdown_done()（关停已完成）；任一命中即 SCHED_ERR_STATE 早退，不分配 G、不取栈。
+//   sched_join 入口看 sched_m_shutdown_done()：关停完成后孤儿清扫已回收全部 DEAD 句柄，旧句柄一律 SCHED_ERR_STATE，
+//   不再触碰可能已复用的槽位（确定性拒绝，而非碰巧撞上 joinable == 0）。spawn / join 与 shutdown 并发仍属串行契约禁止。
 //
 // 内存配对义务
 // - 本文件无 mmap/sem 分配；g_new 取得的 G 在入队失败路径经 g_recycle 归还（栈 → 池/munmap，sem_destroy），
 //   入队成功后所有权移交调度器（DEAD 回收）或 join（句柄消耗）。
 //
 // 错误传播路径（纯返回码）
-// - sched_spawn：SCHED_OK / INVAL / STATE（未启动、全局队列 init 失败）/ FULL（退避耗尽）/ SYS（透传 g_new）。
-// - sched_join：SCHED_OK / INVAL / STATE / SYS（g_recycle 的 munmap 失败）。
+// - sched_spawn：SCHED_OK / INVAL / STATE（未启动、关停已开始或已完成、全局队列 init 失败）/ FULL（退避耗尽）/
+//   SYS（透传 g_new）。
+// - sched_join：SCHED_OK / INVAL / STATE（关停已完成、句柄已消耗 / 未入队 / detached）/ SYS（g_recycle 的 munmap 失败）；
+//   STATE 另含 g_recycle 自身的状态守卫（结构已回收——正常路径不可达）。
 
 /* clock_nanosleep 为 POSIX.1-2001 扩展，-std=c11 严格模式默认不暴露：须在首个系统头之前开启（沿用 p.c 最小面）。 */
 #define _DEFAULT_SOURCE
@@ -76,8 +83,10 @@ int sched_spawn(sched_g_entry entry, void *ctx, sched_g_t **out)
     if (out != NULL) {
         *out = NULL;
     }
-    if (sched_m_count() == 0u) {
-        return SCHED_ERR_STATE; /* sched_start 未启动（或已关停） */
+    /* 关停门（low-4）：count 在 M join 完成前仍非 0，仅看 count 会让 spawn×shutdown 窗口里的 G 静默泄漏
+     * （入队到正在排空 / 已销毁的队列）；三态任一命中即早退——不分配 G、不取栈、零残留。 */
+    if (sched_m_count() == 0u || sched_m_shutdown_requested() || sched_m_shutdown_done()) {
+        return SCHED_ERR_STATE; /* sched_start 未启动 / 关停已开始 / 关停已完成 */
     }
     m = sched_current_m();
 
@@ -125,6 +134,11 @@ int sched_join(sched_g_t *g)
 {
     if (!g_in_table(g)) {
         return SCHED_ERR_INVAL;
+    }
+    /* 关停门（med-1）：先于任何句柄字段读取——清扫已把 DEAD 孤儿回收（joinable 清零），此时读字段虽大概率得 0，
+     * 但槽位随时可能被下一次 start 后的 spawn 复用；按标志确定性拒绝，不碰句柄。 */
+    if (sched_m_shutdown_done()) {
+        return SCHED_ERR_STATE; /* 关停已完成：旧句柄一律失效 */
     }
     /*
      * 睡前预检只读 joinable，不读 state：G 运行期间 state 由 M 普通写（RUNNING/YIELDING/DEAD），此时读它是数据竞争

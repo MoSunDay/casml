@@ -30,6 +30,9 @@ fiber_asan.h（ASan weak 注解）/ fiber_tsan.h（TSan weak 注解；两者均�
 非对应 sanitizer 构建下符号为 NULL、运行期判空跳过，白名单外零依赖纪律不破。规则：跨 TLS fiber 切换的注解函数
 （`fiber_tsan_switch_to`）必须 `no_sanitize_thread`，且带插桩的函数帧必须在同一 fiber 上进入/退出（影子栈配对不变式，详见该头）。
 
+不可能路径的响亮终止（R3-2 泄漏审计 low-5，`g.c` trampoline）：用编译器内建 `__builtin_trap()`（SIGILL），不用 `abort()`——
+后者需 `<stdlib.h>`，不在白名单；内建由 GCC/Clang 自身展开为陷阱指令，不引入 libc 头依赖，白名单与红线均不变。
+
 ## 红线（机检非零退出）
 
 1. **禁裸 syscall**：`syscall(`、`SYS_*` 常量一律禁止，libc 封装内已含系统调用。

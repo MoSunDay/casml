@@ -18,12 +18,12 @@ typedef struct sched_p sched_p_t;
  */
 
 typedef enum sched_g_state {
-    G_FREE = 0,   /* 零值：结构在进程级自由表（或尚未分配）——句柄已消耗 / 从未存在，join 一律拒绝 */
+    G_FREE = 0,   /* 零值：结构在进程级自由表（或尚未分配）——句柄已消耗 / 从未存在，join / recycle 一律拒绝 */
     G_IDLE,       /* 已 g_new，未入队（结构归调用方独占） */
     G_RUNNABLE,   /* 已挂到某 P 的 runq / runnext 或全局队列 */
     G_RUNNING,    /* 被某 M 持有执行中 */
     G_YIELDING,   /* R3-2/T5：G 内 sched_g_yield 已让出——不在任何队列中，等切入方回切后把它重新入队（置回 G_RUNNABLE） */
-    G_DEAD        /* entry 已返回，栈已归还池；joinable 的等待 join 消耗句柄后结构回收 */
+    G_DEAD        /* entry 已返回，栈已归还池；joinable 的等待 join 消耗句柄后结构回收；未 join 的由关停孤儿清扫回收 */
 } sched_g_state_t;
 
 /* G 入口：纯函数指针 + ctx（05 §4：无闭包，ctx 期限 'static）。 */
@@ -86,11 +86,26 @@ int g_new(sched_p_t *p, sched_g_entry entry, void *ctx, sched_g_t **out);
 int g_dead_finish(sched_p_t *p, sched_g_t *g);
 
 /*
- * g_recycle：全量回收未执行过的 G（栈归还 p 池——p == NULL 或栈已归还则跳过/直接 munmap → sem_destroy → 结构归自由表）。
- *   调用前提：调用方独占该 G（从未入队、或已 DEAD 且 join 已返回）。返回 SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_SYS。
+ * g_recycle：一次性全量回收（栈归还 p 池——p == NULL 或栈已归还则直接 munmap / 跳过 → sem_destroy → 结构归自由表）。
+ *   状态守卫（R3-2 泄漏审计 med-2）：每个 G 生命周期恰调用一次。合法时机只有两种，且调用方独占该 G：
+ *   (1) 已 DEAD 且 join 已拿到 done 信号量（sched_join 消耗句柄 / 关停孤儿清扫）；
+ *   (2) 从未入队的 G_IDLE（g_new 成功但 spawn 入队失败的回滚）。
+ *   state == G_FREE（已回收或从未分配）即 SCHED_ERR_STATE 直接返回：不碰 live 计数、不重复入自由表——
+ *   否则 live 下溢 + 自由表重复节点 ⇒ 同一栈二次归还。join 返回后句柄已消耗，再 recycle 即双重回收。
+ *   返回 SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_STATE（已回收）/ SCHED_ERR_SYS（munmap 失败，回收仍完成）。
  *   幂等于栈：stack_base == NULL 时不二次归还。
  */
 int g_recycle(sched_p_t *p, sched_g_t *g);
+
+/*
+ * g_sweep_dead：关停孤儿清扫（R3-2 泄漏审计 med-1）——遍历 G 表，把仍处 G_DEAD 的结构（已跑完但从未 join 的 joinable G：
+ *   栈已由 g_dead_finish 归还、done 已 post，只剩 done 信号量 + 表槽）经 g_recycle 归还（sem_destroy → 结构归自由表）。
+ *   只触碰 G_DEAD；IDLE / RUNNABLE / RUNNING / YIELDING 原样保留——关停后仍存活即调用方契约违反或库 bug，
+ *   由 sched_shutdown 尾检（g_live_count() != 0 → SCHED_ERR_STATE）上报，不在清扫中掩盖。
+ *   调用前提：G 表静默——全部 M 已 join、无并发 spawn / join（sched_shutdown 在 m_reap 之后调用）。
+ *   返回：回收的孤儿数；任一回收失败（munmap）经 *rc 上报 SCHED_ERR_SYS，清扫不中断。
+ */
+unsigned g_sweep_dead(int *rc);
 
 /* 句柄粗校验：指针落在 G 表内且按结构体对齐（不触碰字段）。非法句柄 → 0。 */
 int g_in_table(const sched_g_t *g);

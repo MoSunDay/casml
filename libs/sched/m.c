@@ -37,13 +37,20 @@
 //   → 销毁已 init 的信号量 → p_destroy 全部已 init 的 P → 清零 M 结构与计数 → started 归 0。
 // - 关停路径即使某个 pthread_join 失败也继续 join 其余线程（零残留线程是硬承诺），
 //   错误只经返回码上报（SCHED_ERR_SYS），不提前返回、不跳过任何回收步骤。
+// - 关停孤儿清扫（R3-2 泄漏审计 med-1）：m_reap 之后 G 表静默，g_sweep_dead 把仍处 DEAD 的 joinable G（跑完但从未 join：
+//   栈已归还、done 已 post，只剩 done 信号量 + 表槽）经 g_recycle 回收；只碰 DEAD，其余存活状态由尾检上报。
+//   此前这些孤儿永久占用 G 表槽（上限 8192）与信号量，shutdown 不回收。
+// - shutdown_done（生命周期标志）：sched_start 清 0，sched_shutdown 在全部回收（含清扫）完成后置 1——置位期间
+//   sched_join / sched_spawn 一律 SCHED_ERR_STATE（旧句柄已随清扫失效，不得再触碰可能已复用的槽位）。
+// - 错误聚合：sched_shutdown 的四个清理步骤（reap / 清扫 / m_release / 尾检）无论前一步是否失败都全部执行，
+//   返回码聚合（m_agg：首个非 OK 优先；尾检 SCHED_ERR_STATE 覆盖 SYS）。
 //
 // 错误传播路径（纯返回码，无异常、无全局错误变量、错误后状态可重启）：
 // - sched_start：SCHED_OK / SCHED_ERR_INVAL（nprocs 为 0 或超上限）/
 //   SCHED_ERR_STATE（已在运行）/ SCHED_ERR_THREAD（线程创建失败，已回收并还原）/
 //   SCHED_ERR_SYS（信号量初始化失败，已回收并还原）/ p_init 错误码原样透传。
-// - sched_shutdown：SCHED_OK / SCHED_ERR_STATE（未启动或正在关停）/
-//   SCHED_ERR_SYS（join 失败；其余回收照常完成）。
+// - sched_shutdown：SCHED_OK / SCHED_ERR_STATE（未启动或正在关停；或尾检：全部回收后仍有存活 G / 全局队列非空）/
+//   SCHED_ERR_SYS（join / 孤儿清扫 munmap / sem_destroy / p_destroy 任一失败；其余回收照常完成，错误聚合上报）。
 // - sched_wake_one：1 = 已认领并 post 一个 M；0 = 无可认领的 M（未启动，或全在运行/已被认领）。
 // - 调度循环观测：steals（loop.c，经 sched_loop_reset 在 start 归零）/ recheck_hits / running 均只做观测与排空判据，
 //   不参与唤醒协议。
@@ -70,6 +77,7 @@ static struct {
     _Atomic unsigned recheck_hits; /* park 窗口复检命中次数（T4：封窗口的可观测证据） */
     _Atomic int shutdown;      /* 0 运行 / 1 要求退出（M 退出前须排空，见 loop.c） */
     _Atomic int started;       /* 0 未启动 / 1 已启动（CAS 所有权） */
+    _Atomic int shutdown_done; /* 0 运行中或从未关停 / 1 最近一次关停已完成全部回收（含孤儿清扫）——旧句柄一律失效，见 m.h */
 } g_pool;
 
 /*
@@ -180,16 +188,23 @@ static int m_reap(unsigned thr_created)
  * 释放池资源（调用前提：相关线程已全部 join）。
  * p_inited = 已 init 的 P 数（也是已填字段的 M 数）；sem_inited = 已 init 的信号量数。
  * 次序：销毁信号量 → p_destroy → 清零 M 结构 → 归零计数与关停标志。
+ * 错误聚合（R3-2 泄漏审计 low-3）：任一步失败只记录 SCHED_ERR_SYS，不提前返回、不跳过任何后续步骤
+ * （p_destroy 的 munmap 失败此前被 (void) 吞掉，关停仍报 OK）；全部步骤完成后聚合返回。
  */
-static void m_release(unsigned p_inited, unsigned sem_inited)
+static int m_release(unsigned p_inited, unsigned sem_inited)
 {
     unsigned i;
+    int rc = SCHED_OK;
 
     for (i = 0; i < sem_inited; i++) {
-        (void)sem_destroy(&g_pool.ms[i].park);
+        if (sem_destroy(&g_pool.ms[i].park) != 0) {
+            rc = SCHED_ERR_SYS; /* 记录不中断：其余信号量与 P 照常销毁 */
+        }
     }
     for (i = 0; i < p_inited; i++) {
-        (void)p_destroy(&g_pool.ps[i]);
+        if (p_destroy(&g_pool.ps[i]) != SCHED_OK) {
+            rc = SCHED_ERR_SYS; /* munmap 失败等：记录不中断，继续销毁其余 P */
+        }
     }
     for (i = 0; i < p_inited; i++) {
         memset(&g_pool.ms[i], 0, sizeof(g_pool.ms[i]));
@@ -202,6 +217,13 @@ static void m_release(unsigned p_inited, unsigned sem_inited)
     atomic_store_explicit(&g_pool.running, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.recheck_hits, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.shutdown, 0, memory_order_relaxed);
+    return rc;
+}
+
+/* 错误聚合：首个非 OK 码优先（回收步骤的次序即上报优先级），全 OK 才 OK。 */
+static int m_agg(int acc, int rc)
+{
+    return (acc == SCHED_OK) ? rc : acc;
 }
 
 int sched_start(unsigned nprocs)
@@ -220,6 +242,7 @@ int sched_start(unsigned nprocs)
         return SCHED_ERR_STATE; /* 已在运行：所有权 CAS 失败 */
     }
     atomic_store_explicit(&g_pool.shutdown, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.shutdown_done, 0, memory_order_relaxed); /* 新一轮生命周期：spawn/join 门重新打开 */
     atomic_store_explicit(&g_pool.count, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.parked, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.wakeups, 0u, memory_order_relaxed);
@@ -258,22 +281,30 @@ int sched_start(unsigned nprocs)
     return SCHED_OK;
 
 fail:
-    /* 部分启动失败：置关停标志唤醒并 join 已创建线程，全量回收后归还所有权。 */
+    /* 部分启动失败：置关停标志唤醒并 join 已创建线程，全量回收后归还所有权。
+     * 回收错误不覆盖原始失败码（rc 已是 THREAD/SYS/p_init 错误码，保留给调用方定位首因）。 */
     atomic_store_explicit(&g_pool.shutdown, 1, memory_order_release);
     (void)m_reap(thr_created);
-    m_release(p_inited, sem_inited);
+    (void)m_release(p_inited, sem_inited);
     atomic_store_explicit(&g_pool.started, 0, memory_order_release);
     return rc;
 }
 
 /*
- * 关停（R3-2/T4 扩展为"排空后退出"）：shutdown=1（release）→ 逐 M post 唤醒 → join。
- * M 读到 shutdown 即进入排空模式（loop.c）：不再 park，消费三级队列直到"无在飞 G 且队列皆空"才返回；
- * 故 join 返回 ⇒ 在飞 G 已跑完、队列为空、joinable 的 done 已 post（随后 join 句柄立即返回）。残留线程恒为 0。
+ * 关停（R3-2/T4 扩展为"排空后退出"，R3-2 泄漏审计扩展为"清扫 + 错误聚合 + 尾检"）：
+ *   shutdown=1（release）→ 逐 M post 唤醒 → join 全部。M 读到 shutdown 即进入排空模式（loop.c）：不再 park，
+ *   消费三级队列直到"无在飞 G 且队列皆空"才返回；故 join 返回 ⇒ 在飞 G 已跑完、队列为空、joinable 的 done 已 post。
+ *   → 孤儿清扫（med-1）：join 完成后 G 表静默，仍处 DEAD 的 joinable G（跑完但从未 join）经 g_sweep_dead 回收
+ *     done 信号量与表槽；非 DEAD 的存活 G 刻意不碰，交给尾检。
+ *   → m_release：sem_destroy + p_destroy 全部 + 清零，任一步失败不跳过其余（low-3）。
+ *   → shutdown_done=1：此后 sched_join 对一切句柄、sched_spawn 对一切调用一律 SCHED_ERR_STATE（旧句柄已随清扫失效，med-1 契约）。
+ *   → 尾检（low-4）：g_live_count() 与 sched_globalq_len() 必须为 0，否则 SCHED_ERR_STATE 显式上报。
+ * 残留线程恒为 0。
  */
 int sched_shutdown(void)
 {
     unsigned n;
+    int sweep_rc;
     int expected = 1;
     int rc;
 
@@ -282,8 +313,16 @@ int sched_shutdown(void)
     }
     atomic_store_explicit(&g_pool.shutdown, 1, memory_order_release);
     n = atomic_load_explicit(&g_pool.count, memory_order_acquire);
-    rc = m_reap(n);      /* 逐 M post 唤醒 → join 全部（M 自行排空后退出） */
-    m_release(n, n);     /* sem_destroy + p_destroy 全部 + 清零 */
+    rc = m_reap(n);                  /* 逐 M post 唤醒 → join 全部（M 自行排空后退出） */
+    (void)g_sweep_dead(&sweep_rc);   /* 孤儿清扫：全部 M 已 join，G 表静默 */
+    rc = m_agg(rc, sweep_rc);
+    rc = m_agg(rc, m_release(n, n)); /* sem_destroy + p_destroy 全部 + 清零：错误聚合，不提前返回 */
+    atomic_store_explicit(&g_pool.shutdown_done, 1, memory_order_release);
+    /* 尾检：全部回收后仍有存活 G（IDLE/RUNNABLE/RUNNING/YIELDING——清扫刻意不碰）或全局队列非空 ⇒ 关停排空契约被破，
+     * 静默返回 OK 会把泄漏留给下一次 start；以 SCHED_ERR_STATE 显式上报（优先于清理步骤的 SYS 聚合值）。 */
+    if (g_live_count() != 0u || sched_globalq_len() != 0u) {
+        rc = SCHED_ERR_STATE;
+    }
     return rc;
 }
 
@@ -296,6 +335,11 @@ sched_p_t *sched_p_slot(unsigned i)
 int sched_m_shutdown_requested(void)
 {
     return atomic_load_explicit(&g_pool.shutdown, memory_order_acquire) != 0;
+}
+
+int sched_m_shutdown_done(void)
+{
+    return atomic_load_explicit(&g_pool.shutdown_done, memory_order_acquire) != 0;
 }
 
 unsigned sched_m_running_count(void)

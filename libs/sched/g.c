@@ -13,6 +13,9 @@
 // - state：RUNNING→DEAD 在 trampoline 写（普通写，G 栈上）；g_dead_finish 在切入方栈上读 G_DEAD（同线程、switch 返回之后，
 //   无并发）；joiner 经 done 信号量（sem_post → sem_wait 的 happens-before）读到 G_DEAD。
 //   g_free 先置 G_FREE 再 push 自由表（release），下任持有者 pop（acquire）后 g_new 全量重填业务字段。
+//   g_recycle 入口守卫：state == G_FREE 即拒绝（SCHED_ERR_STATE）——每个 G 生命周期恰一次回收，重复 recycle 会 live 下溢
+//   + 自由表重复节点（⇒ 栈二次归还）；g_dead_finish 同样只接受 G_DEAD。g_free 的全部调用点（g_recycle / g_dead_finish）
+//   均经状态守卫，自身不再检查。
 // - 栈：p != NULL 走 P 栈池（p_stack_get/p_stack_put，P 私有——调用线程必须是该 P 的持有者）；NULL 直接映射/归还。
 //   两条路径的 mmap/munmap 都经 gstack.c（R3-2/T5：guard 页 + 配对计数），本文件不直接触碰 mmap。
 //   栈归还在 g_dead_finish（切入方栈上）执行，G 自己的栈在 trampoline 返回前始终完整——归还即可能 munmap，
@@ -38,7 +41,10 @@
 // 错误传播路径（纯返回码）
 // - g_new：SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_FULL（表耗尽）/ SCHED_ERR_SYS（栈、sem_init、getcontext 失败，零残留）。
 // - g_dead_finish：SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_STATE（非 DEAD）/ SCHED_ERR_SYS（munmap 失败，回收仍完成）。
-// - g_recycle：SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_SYS。g_in_table：1 合法 / 0 非法。
+// - g_recycle：SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_STATE（结构已回收——每个 G 生命周期恰一次，重复即错误）/
+//   SCHED_ERR_SYS（munmap 失败，回收仍完成）。g_in_table：1 合法 / 0 非法。
+// - g_sweep_dead（关停孤儿清扫，R3-2 泄漏审计 med-1）：返回回收的 DEAD 孤儿数；任一回收失败经 *rc 上报 SCHED_ERR_SYS
+//   （清扫不中断）。调用前提：G 表静默（全部 M 已 join，无并发 spawn/join）。
 // - g_live_count / g_free_count：relaxed 观测快照。
 
 #include "config.h"
@@ -276,9 +282,36 @@ int g_recycle(sched_p_t *p, sched_g_t *g)
     if (!g_in_table(g)) {
         return SCHED_ERR_INVAL;
     }
+    if (g->state == G_FREE) {
+        /* 状态守卫（med-2）：每个 G 生命周期恰一次回收。已回收 / 从未分配的结构直接拒绝——
+         * 不碰 live 计数（否则下溢）、不重复 push 自由表（否则重复节点 ⇒ 同一栈二次归还）。 */
+        return SCHED_ERR_STATE;
+    }
     rc = g_release_stack(p, g);
     g_free(g);
     return rc;
+}
+
+unsigned g_sweep_dead(int *rc)
+{
+    unsigned swept = 0u;
+
+    if (rc != NULL) {
+        *rc = SCHED_OK;
+    }
+    /* G 表此刻静默（全部 M 已 join、无并发 spawn/join）：state 普通读无竞争；只回收 DEAD 孤儿，其余状态留给尾检上报。 */
+    for (unsigned i = 0u; i < SCHED_MAX_G; i++) {
+        sched_g_t *g = &g_tab.gs[i];
+
+        if (g->state != G_DEAD) {
+            continue;
+        }
+        if (g_recycle(NULL, g) != SCHED_OK && rc != NULL && *rc == SCHED_OK) {
+            *rc = SCHED_ERR_SYS; /* munmap 失败：记录不中断，继续清扫其余孤儿 */
+        }
+        swept++;
+    }
+    return swept;
 }
 
 /*
@@ -289,7 +322,10 @@ int g_recycle(sched_p_t *p, sched_g_t *g)
  * 3. entry 返回 → G_DEAD。本函数绝不释放 G 自己的栈（归还即可能 munmap）；释放由切入方在回切后 g_dead_finish 完成。
  * 4. 回切：ASan 注解（本 fiber 将亡，不保存 fake stack；区间 = 最近一次恢复时记下的切入方栈）→ setcontext(g->ret_ctx)
  *    （entry 返回后才读取——yield 可换 M），不返回。
- * 契约：切入方必须先设 sched_current_m()->cur_g = g 与 g->ret_ctx；违反时以线程退出代替未定义行为。
+ * 契约：切入方必须先设 sched_current_m()->cur_g = g 与 g->ret_ctx。违反（或 setcontext 回切失败）属不可能路径：
+ *   以 __builtin_trap() 立即终止进程（SIGILL，响亮失败）。此前为 pthread_exit——M 线程静默消失，G 永不 DEAD、
+ *   栈与结构泄漏，sched_shutdown 的 join/排空永远等不到（R3-2 泄漏审计 low-5）。用编译器内建而非 abort()：
+ *   <stdlib.h> 不在 check-sched-deps 白名单，白名单外零依赖纪律不破。
  */
 static void g_trampoline(void) __attribute__((no_sanitize_thread));
 
@@ -305,7 +341,7 @@ static void g_trampoline(void)
     m = sched_current_m();
     g = (m != NULL) ? m->cur_g : NULL;
     if (g == NULL || g->ret_ctx == NULL) {
-        pthread_exit(NULL); /* 不可能路径：切入方契约违反 */
+        __builtin_trap(); /* 不可能路径：切入方契约违反——响亮终止，不静默泄漏线程 */
     }
     if (g->fiber == NULL) {
         /* 首次切入：此刻 TLS cur_thread 仍是切入方（M）的 fiber，__tsan_create_fiber 内部临时切到新 fiber 再切回——
@@ -322,6 +358,6 @@ static void g_trampoline(void)
     /* 回切目标必须在 entry 返回之后再取：若在调用前缓存，yield 跨 M 恢复后会 setcontext 进旧 M 已消亡的栈帧。
      * 此刻结构仍归本 G 独占（切入方正阻塞在 swapcontext 里等我们回切，不可能先行回收）。 */
     ret_ctx = g->ret_ctx;
-    (void)setcontext(ret_ctx); /* 成功则不返回；失败（不可能）落到线程退出 */
-    pthread_exit(NULL);
+    (void)setcontext(ret_ctx); /* 成功则不返回；失败（不可能）落到 trap */
+    __builtin_trap();
 }
