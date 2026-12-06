@@ -135,6 +135,13 @@ echo "== libs/sched T4/T5 runtime tests: findrunnable loop, switchto/yield, guar
 # 守护页用例 fork 子进程撞 PROT_NONE 页，父进程 waitpid 断言 SIGSEGV；冒烟 1e3 G、排空 300 G（T7 再扩 1e5）。
 ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_rt_test
 
+echo "== libs/sched T6 work-stealing stress: 4P concurrent spawn 2e4, checksum, steal>0, no starvation (ASan+LSan) =="
+# 与 rt_test 同理关闭栈保护：stress G 跨 sched_g_yield 存活的帧会迁移线程（canary 每线程一份）。
+"$CC" $CFLAGS -fsanitize=address -fsanitize=leak -fno-stack-protector -Ilibs/sched \
+    -o build/sched_steal_test tests/sched_steal_test.c build/libsched.a -lpthread
+# timeout 180：5 轮 × 2e4 G；偷取饿死（feeder 的本地 runq 永远偷不走）/ join 丢 post / 关停不排空都以 124 显式红。
+ASAN_OPTIONS=detect_leaks=1 timeout 180 ./build/sched_steal_test
+
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
 
