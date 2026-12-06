@@ -142,6 +142,14 @@ echo "== libs/sched T6 work-stealing stress: 4P concurrent spawn 2e4, checksum, 
 # timeout 180：5 轮 × 2e4 G；偷取饿死（feeder 的本地 runq 永远偷不走）/ join 丢 post / 关停不排空都以 124 显式红。
 ASAN_OPTIONS=detect_leaks=1 timeout 180 ./build/sched_steal_test
 
+echo "== libs/sched T7 stress smoke: 1e5 G on 4P (mixed joinable/detached, yields, checksum) + spawn storm FULL+backoff retry (ASan+LSan) =="
+# 与 rt_test 同理关闭栈保护：stress G 跨 sched_g_yield 存活的帧会迁移线程（canary 每线程一份）。
+"$CC" $CFLAGS -fsanitize=address -fsanitize=leak -fno-stack-protector -Ilibs/sched \
+    -o build/sched_stress_test tests/sched_stress_test.c build/libsched.a -lpthread
+# timeout 300：实测 ASan+LSan 下 1e5 冒烟 + 8e3 风暴约 2 s；风暴段有意走 SCHED_ERR_FULL 有界退避（每次 ≤13 ms）。
+# 丢唤醒（M 睡死）/ join 丢 post / FULL 重试不收敛 / 关停不排空都以 124 显式红而非卡死 CI。
+ASAN_OPTIONS=detect_leaks=1 timeout 300 ./build/sched_stress_test
+
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
 
