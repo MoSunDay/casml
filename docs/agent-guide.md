@@ -49,7 +49,7 @@ FILE *f = fopen("a.txt", "r");
 extern owned File *open_path(const char *path);
 
 // app.cl
-import bindings.file;
+import bindings::file;
 
 int main(void) {
     owned File *f = open_path("a.txt");   // 拿到的就是"会被自动释放"的资源

@@ -169,7 +169,7 @@ int main(void) {
 
 ```c
 // apps/echo.cl —— 处理器无闭包，状态经 ctx 传递
-fn on_request(void *ctx, Request *req, Response *res) -> void {
+void on_request(void *ctx, Request *req, Response *res) {
     Config *cfg = (Config *)ctx;
     response_set_body(res, req->body);
     log_info("echo", cfg->name);   // 日志字段受黑名单脱敏保护
