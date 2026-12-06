@@ -29,6 +29,28 @@
 #define SCHED_STEAL_NUMER 1u
 #define SCHED_STEAL_DENOM 2u
 
+/*
+ * G 结构表容量（R3-2/T3）：进程级静态表，零动态分配、零锁（bump 游标 + 无锁回收栈）。
+ * 取值 8192 的取舍：
+ *   - 不必 ≥ 1e5（T7 冒烟总数）：G DEAD 后结构即回收复用，表只需容纳"同时存活"的 G；
+ *     spawn 风暴下表满走 SCHED_ERR_FULL + 有界休眠退避（调用方重试），不丢不阻塞死。
+ *   - 4 个默认 P 的队列总容量 = 4×256（本地）+ 4096（全局）+ 4（运行中）= 5128，
+ *     8192 再留 ~3k 余量给"已 DEAD 未 join"的句柄；16 P 时队列容量（8196）略超表，
+ *     由退避吸收（P 数与表容量配比进 B6 ADR）。
+ *   - 静态内存：sizeof(sched_g_t) ≈ 1 KiB（含 ucontext_t 968B + sem_t），8192 × 1 KiB ≈ 8 MiB
+ *     BSS（零页，按触碰逐步驻留）；G 栈另计：存活 G 各 8 KiB（mmap/池），表满上限 64 MiB。
+ */
+#define SCHED_MAX_G 8192u
+
+/*
+ * spawn 入队失败的有界休眠退避（R3-2/T3；G 表满与两级队列皆满共用一份预算）：
+ * 第 k 次失败后休眠 min(MIN_NS << k, MAX_NS)，总尝试 TRIES 次（含首发）后返回 SCHED_ERR_FULL。
+ * 等待形态只有 clock_nanosleep（零忙等）；最坏累计休眠 ≈ 0.1+0.2+0.4+0.8+1.6+3.2+6.4 = 12.7 ms。
+ */
+#define SCHED_SPAWN_BACKOFF_MIN_NS 100000u
+#define SCHED_SPAWN_BACKOFF_MAX_NS 10000000u
+#define SCHED_SPAWN_BACKOFF_TRIES 8u
+
 /* 统一错误码：错误经返回码传播（M3 后对齐 Result）。 */
 enum {
     SCHED_OK = 0,        /* 成功 */
@@ -56,5 +78,12 @@ _Static_assert(SCHED_G_STACK_SIZE >= 4096u, "G stack size must be at least one p
 /* 栈池与 M 池规模下限。 */
 _Static_assert(SCHED_STACK_POOL_MAX >= 2u, "stack pool too small");
 _Static_assert(SCHED_MAX_M >= 1u, "M pool must allow at least one M");
+
+/* G 表：回收栈用 32 位 idx + 32 位 tag 编码，表容量必须落在 idx 域内且留出空哨兵。 */
+_Static_assert(SCHED_MAX_G >= 1u && SCHED_MAX_G < 0xffffffffu, "G table size must fit the free-list index field");
+
+/* 退避参数：单次上限 ≥ 首次值，至少首发 + 一次重试，否则"有界退避"退化为立即 FULL。 */
+_Static_assert(SCHED_SPAWN_BACKOFF_MAX_NS >= SCHED_SPAWN_BACKOFF_MIN_NS, "backoff max must cover min");
+_Static_assert(SCHED_SPAWN_BACKOFF_TRIES >= 2u, "backoff needs at least one retry");
 
 #endif /* CASML_SCHED_CONFIG_H */

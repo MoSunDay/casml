@@ -17,6 +17,9 @@
 //   才 sem_post（认领 = 独占唤醒权）。M 侧先发布 state=M_PARKED 再递增 parked，故
 //   “parked > 0 ⇒ 至少一个 M 可认领（或已被认领）”；一次入队只认领一个 M，一个 M 每次 park
 //   至多被认领一次 ⇒ 防惊群。sem 计数持久 ⇒ post 早于 sem_wait 不丢唤醒（无需睡前检查）。
+// - 当前 M 身份（R3-2/T3）：_Thread_local 指针 t_cur_m，线程私有、无跨线程访问；
+//   M 线程入口自置，非 M 线程恒 NULL；g.c trampoline 经此读 m->cur_g（切入方在 swapcontext 前写入，
+//   同线程内先行发生于 trampoline 读取）。
 // - 关停序：shutdown 置 1（release）先于逐 M sem_post；M 醒来后以 acquire 复读 shutdown。
 //   sem_post 使 park 信号量计数持久 +1，即使 M 尚未进入 sem_wait 也绝不丢失唤醒；
 //   先 post 后 join 的次序保证每个已创建线程都被投递唤醒、join 必然返回，无永久阻塞。
@@ -110,6 +113,8 @@ static void *m_main(void *arg)
 {
     sched_m_t *m = arg;
 
+    /* 线程身份先于一切：g.c trampoline / sched_spawn 经 sched_current_m() 取本 M（cur_g、p）。 */
+    sched_set_current_m(m);
     atomic_store_explicit(&m->state, M_RUNNING, memory_order_release);
     while (m_park(m)) {
         /* B3 调度循环在此接入：醒来后复检队列，取不到 G 则重新 park。 */
@@ -302,4 +307,21 @@ unsigned sched_m_wakeups(void)
 unsigned sched_m_parked_low(void)
 {
     return atomic_load_explicit(&g_pool.parked_low, memory_order_acquire);
+}
+
+/*
+ * 当前线程的 M（R3-2/T3）：C11 线程存储期指针——每线程一份，读写的都是本线程私有副本，零竞争、无序约束。
+ * M 线程由 m_main 入口写入；非 M 线程恒 NULL（或测试泵注入的伪 M：只需 cur_g / p 两字段有效，
+ * 其余字段不得被运行时触碰——trampoline 与 spawn 只读这两项）。
+ */
+static _Thread_local sched_m_t *t_cur_m = NULL;
+
+sched_m_t *sched_current_m(void)
+{
+    return t_cur_m;
+}
+
+void sched_set_current_m(sched_m_t *m)
+{
+    t_cur_m = m;
 }

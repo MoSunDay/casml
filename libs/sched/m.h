@@ -54,6 +54,15 @@ unsigned sched_m_wakeups(void);      /* 累计从 sem_wait 返回的次数（零
 unsigned sched_m_parked_low(void);   /* parked 低水位：只要发生过唤醒就低于启动时的 M 数 */
 
 /*
+ * 当前线程的 M 身份（R3-2/T3）：C11 _Thread_local 指针，每线程一份、零竞争。
+ * M 线程在 m_main 入口自置；非 M 线程恒 NULL——sched_spawn 据此选"本地 runq（M 线程）/ 全局队列（无 P 线程）"，
+ * g.c 的 trampoline 据此取 m->cur_g（entry/ctx 不走 makecontext 变参）。
+ * sched_set_current_m：运行时引导（m_main）与测试泵注入伪 M（仅需 cur_g/p 两字段有效）用；传 NULL 清除。
+ */
+sched_m_t *sched_current_m(void);
+void sched_set_current_m(sched_m_t *m);
+
+/*
  * 唤醒一个 parked M：G 入队后调用一次（T3/T4 接入；本批次只提供原语）。
  * 认领 = CAS M_PARKED→M_RUNNING 独占唤醒权，故一次调用最多 post 一个 M、一个 M 每次 park
  * 至多被认领一次（防惊群）；sem 计数持久 ⇒ post 早于 park 不丢唤醒。

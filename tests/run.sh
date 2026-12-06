@@ -80,6 +80,24 @@ case "$err" in
     *) echo "FAIL: unexpected checker output: $err" >&2; exit 1 ;;
 esac
 
+# 同一机检的第二条红灯路径（禁止符号正则：锁原语 / 忙等让步）单独验：该路径历史上因 `| while` 子 shell 吞掉
+# fail 标志而"报而不红"（stderr 有命中、exit 0），故两个 fixture 都必须以非零退出才算红。
+for fixture in 'int bad_yield(void) { return sched_yield(); }|sched_yield' \
+               'int bad_lock(void) { pthread_mutex_t m; return pthread_mutex_lock(&m); }|pthread_mutex_'; do
+    BADDIR="$(mktemp -d)"
+    printf '%s\n' "${fixture%%|*}" > "$BADDIR/bad.h"
+    err="$(CHECK_SCHED_DEPS_EXTRA="$BADDIR" "$ROOT/tools/check-sched-deps.sh" 2>&1)" && status=0 || status=$?
+    rm -rf "$BADDIR"
+    if [ "$status" -eq 0 ]; then
+        echo "FAIL: dependency checker accepted forbidden-symbol fixture: ${fixture%%|*}" >&2
+        exit 1
+    fi
+    case "$err" in
+        *"${fixture##*|}"*) echo "$err" | head -n 1 ;;
+        *) echo "FAIL: unexpected checker output: $err" >&2; exit 1 ;;
+    esac
+done
+
 echo "== libs/sched build =="
 make -C libs/sched CC="$CC"
 
@@ -100,6 +118,13 @@ echo "== libs/sched global queue (vyukov MPMC) + wake primitive tests (ASan+LSan
     -o build/sched_globalq_test tests/sched_globalq_test.c build/libsched.a -lpthread
 # timeout 120：MPMC 丢条目或唤醒丢失都会让消费者/M 永不收工，以 124 显式红而非卡死 CI。
 ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_globalq_test
+
+echo "== libs/sched G lifecycle + spawn/join tests (ASan+LSan; ucontext via fiber annotations) =="
+"$CC" $CFLAGS -fsanitize=address -fsanitize=leak -Ilibs/sched \
+    -o build/sched_g_test tests/sched_g_test.c build/libsched.a -lpthread
+# timeout 120：spawn 退避累计上限 ≈13 ms（远低于此）；join 丢 post / sem_wait 永久阻塞以 124 显式红而非卡死 CI。
+# ASan × ucontext 采用方案 A（libs/sched/fiber_asan.h weak 注解），保 ASan 覆盖；取舍见 docs/iter/r3-2.md §7。
+ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_g_test
 
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit

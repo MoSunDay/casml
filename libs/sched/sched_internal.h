@@ -11,5 +11,6 @@
 #include "globalq.h"
 #include "m.h"
 #include "p.h"
+#include "sched.h" /* 对外 API（R3-2/T3 spawn/join）；测试经本汇总头一并取得 */
 
 #endif /* CASML_SCHED_INTERNAL_H */

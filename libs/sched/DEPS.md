@@ -11,12 +11,16 @@
 | `semaphore.h` | M park 阻塞原语：`sem_wait`/`sem_post`（零忙等挂起） | B2 起 |
 | `stdatomic.h` | 无锁 runq / 生命周期状态机（C11 atomics，唯一同步原语） | B2 起 |
 | `sys/mman.h` | G 栈分配：`mmap(MAP_STACK)`/`munmap` 严格配对 | B2 起 |
-| `time.h` | `clock_gettime`（bench/退避计时；**不用忙等循环**） | 预留 |
+| `time.h` | `clock_gettime`（bench/测试计时）+ `clock_nanosleep`（spawn/偷取失败的**有界休眠退避**；**不用忙等循环**） | R3-2 启用（T3 spawn 退避；§5 授权项） |
 | `sys/epoll.h` | netpoller（B8 才允许使用） | 预留 |
-| `ucontext.h` | 上下文切换（B5 才允许使用） | 预留 |
+| `ucontext.h` | G 执行上下文：`getcontext`/`makecontext`（T3 G 引导 + trampoline）、`swapcontext`/`setcontext`（T5 switchto、测试泵） | R3-2 启用（§5 授权项；ASan fiber 注解见下） |
 | `stddef.h`/`stdint.h`/`stdbool.h`/`limits.h`/`string.h`/`errno.h` | 基础类型与 `memset`/`memcpy`/`EINTR` | B1 起 |
 
 引号包含（`"config.h"` 等）仅限本目录内头文件，机检校验存在性。
+
+非 libc 依赖说明：ASan fiber 注解 `__sanitizer_start_switch_fiber` / `__sanitizer_finish_switch_fiber`
+以 `__attribute__((weak))` 声明引入（`libs/sched/fiber_asan.h`，R3-2/T3 方案 A），不 include 任何 sanitizer 头；
+非 ASan 构建下符号为 NULL、运行期判空跳过，白名单外零依赖纪律不破。
 
 ## 红线（机检非零退出）
 
