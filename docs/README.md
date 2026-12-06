@@ -14,6 +14,7 @@
 | [iter/batches.md](iter/batches.md) | TODO-R3 批次编排：B1–B9 批次总表、R3-1 – R3-5 迭代表、B6 ADR 先行检查项（零新关键字/4 词不动）、B009/flush 补丁、验收与提交流程 |
 | [iter/r3-1.md](iter/r3-1.md) | R3 迭代一（B1 骨架 + B2 M/P 启动）落地规划：验收清单、任务分解 T1–T7、约束与自检命令 |
 | [iter/r3-2.md](iter/r3-2.md) | R3 迭代二（B3 调度循环 + B4 work-stealing + B5 ucontext）落地规划：验收清单、任务分解 T1–T8、约束与自检命令 |
+| [bench/http-echo.md](bench/http-echo.md) | httpd 对照 nginx 基准报告：验收环境与手段、实测参考值（等核 ratio 3.93，非门禁）、比 nginx 快的 7 个要点、引用时必须携带的诚实话术 |
 
 ## 约定
 
