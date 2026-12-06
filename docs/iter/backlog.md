@@ -27,6 +27,19 @@
 - 落点纪律：纯函数式重写（禁 class）；单文件 ≤400 行；资源经 `owned` + `[[drop]]`；错误经 `Result`。
 - 验收：每结构单元测试 + 差分对照（同输入序列操作结果与 redis 一致；迭代顺序不做承诺）；性能进 `bench/` 对照 `bench/baseline.toml`，热路径必要时下沉 `.asm`/`.c`（05 §5）。
 
+### R1 定案点（2026-12-06 评审）——三件套 / Set=Dict / 两处规范矛盾
+
+- **Set = Dict 复用（redis 源码实证）**：redis 自己就这么做——`t_set.c:1790-1802` `setDictType` 且 `no_value=1`；
+  intset/listpack 只是小编码优化，不实现零语义损失（表中本就标"可选"）。
+  `libs/collections/set` 落点 = dict 的 no_value 视图，不另起数据结构。
+- **List 定案**：用户面 = 动态数组 vec 骨架（连续内存、O(1) 摊还 push）；adlist/quicklist 思路只作内部优化位，
+  不暴露为独立用户类型（对齐 05 §6.2 `vec` 主位）。
+- **矛盾 1（str）定案点**：`plans/05:93` 写 str 是非拥有切片，`plans/06:64` M3 行与上表写 SDS 式 owned 动态串——
+  开工前定名分层（如 owned `Str` 动态串 vs `[]u8`/切片视图），一词一义不得混用；定案后回写 05 §6.1。
+- **矛盾 2（dict）定案点**：`plans/05:101` §6.2 定开放寻址（线性探测），redis dict 是链式 + 渐进 rehash——
+  用户已定"参考 Redis"，倾向 redis 式；定案后回写 05 §6.2（规范先行）。
+- **const 联动**：三件套的 const 视图依赖 TODO-L3 的 const 分层定案，TODO-L3 先行。
+
 ## TODO-R2 · ae 事件循环架构 → net L1 事件层（tcp/http 后端框架）
 
 - 状态：待开工（M6）
@@ -102,8 +115,86 @@ owned Msg *m = sched::recv(ch);
 - **跨 yield 借用**：G 挂起期间借用仍活跃 → yield 点视为借用屏障；保守版 = yield 时要求无活跃借用（新增错误码 B009 登记，契约先于实现，见批次 B009/flush 补丁）。
 - **ctx 'static**：spawn/回调 ctx 期限 'static（对齐 B005 回调期限），栈上局部不得逃逸进 G。
 
+### 无畏并发数据共享（B6 ADR 必答）
+
+- **现状诚实回答：还不支持，且是刻意的**——R3-2 后 G 之间零数据共享：spawn 的 ctx 期限 `'static`
+  （栈不可逃逸，B005）、无 channel（B7 未落地）、join 消耗句柄。共享规则被 B6 ADR（R3-3，ADR 先行硬门禁）
+  刻意推迟——**数据共享契约必须先于实现**。
+- casml 化设计方向（零新关键字，全部由既有 4 词推导）：
+  - **spawn 边界 = 所有权 move 移交**：跨 G 数据要么独占移交（owned + move），要么 `const T*` 共享借用——
+    数据竞争由借检在**编译期**排除，运行时零成本。
+  - **共享可变状态唯一通道 = 同步原语**：B7 channel 的 send=move 衔接借检；B6 定 sync 包装形态。
+  - **Thread 句柄 owned 化 + drop glue = join**：把"未 join 泄露"从运行时兜底问题
+    （R3-2 收口已补 shutdown 孤儿清扫）变成编译期问题。
+- **ADR 必答 6 条**：
+  1. ctx 所有权 / `'static` 细化——spawn ctx 的所有权判据与期限规则
+  2. `const T*` 跨 G 合法性判据——被借对象生命周期覆盖 G 全程的证明义务归谁
+  3. 全局可变状态禁令/包装——可变全局只经 sync 原语暴露的形态
+  4. channel 借检衔接——send=move 与 B009 yield 借用屏障的关系
+  5. drop glue = join 兜底——未显式 join 的 Thread 句柄 drop 语义（隐式 join 亦或编译报错）
+  6. borrowck 与运行时断言分工——哪些竞争靠编译期排除、哪些留运行时显式检查
+
 - 落点：`libs/sched/`（目录按模块拆分：GMP 调度内核热路径 `.c` + `.cl` 安全封装；单文件 ≤400 行；禁 class 纯函数式）。
 - 验收（并入 M7 对应里程碑）：`examples/channels` 全过（spawn/send/recv/close/join + 关闭残留消息逆序释放断言）；百万 G bench（创建/切换/回收）进 `bench/` 对照 `bench/baseline.toml`；LSan 零泄露；shutdown 全量释放（G 栈 mmap、P 结构、Chan 缓冲）；零新关键字回归——词法 718 断言零回归、`keyword_compat.cl` 不动。
+
+## TODO-L1 · import 命名空间 P0 定案清单（M1 T1 前置硬门）
+
+- 状态：待开工（M1 parser T1 前必须定案，否则解析器返工；规范先行——本条不动 plans 正文，定案后回写）
+- 背景：import 命名空间方向评审通过（优于 Python：无 glob/`from *` 污染——EBNF 只有整模块导入；
+  强制 DAG 无循环导入地狱；无 re-export 链——来源永远全路径可静态追溯；
+  4 上下文词 + `cl$` 转义——内建不可遮蔽），但有 3 个 P0 硬伤 + 1 处规范自相矛盾。
+- 参考位置：`plans/01:283-287`（模块语义）、`plans/01:73` vs `plans/02:173` vs `plans/05:54`（C 符号映射三处打架）、
+  `plans/01:284` vs `plans/01:166`/`docs/agent-guide:55`（全限定矛盾）
+
+12 条定案清单（逐条过审后回写 plans/01 + errors.md）：
+
+1. **模块根/文件映射**：`import core;` 对应目录还是文件（`plans/01:283` 只写"按文件组织"，模块根未定义）
+2. **搜索路径**：import 解析的搜索路径顺序与来源
+3. **同名冲突裁决**：`foo.cl` 与 `foo/` 并存时取谁（或定为编译错误）
+4. **`[[export]]` 拆两级 · .cl 可见性**：改为 Rust `pub` 式"对其他模块可见"
+   （现状一词两义：`plans/01:287` 同时承担"外露给其他模块"与"导出给 C"）
+5. **`[[export]]` 拆两级 · C ABI**：导出给 C 另用独立属性（按字面 `core::Str` owned 类型无法跨模块使用是硬伤）
+6. **`#include` 定位**：`.cl` 内 `#` 现非词法合法字节（`#include` 触 E003 非法字符），与 `plans/01:286`
+   "仅用于 C 头文件"、`plans/06` M4 `cc -E` 头导入三者的关系与豁免形态需定案
+7. **extern 传播**：extern 声明是否随 import 传播（现状：不随）
+8. **模块名→C 符号映射**：`plans/01:73`（`net::` 即前缀）vs `plans/02:173`（前缀策略由包自定）vs
+   `plans/05:54`（生成 `cl_net_*`）三处打架定一处
+9. **全限定矛盾裁决**：`plans/01:284` hygiene 要求模块路径限定（`net::Socket`）vs
+   `plans/01:166`/`docs/agent-guide:55` 示例无限定
+10. **import 分隔符定稿**：EBNF 已定 `::`，全部文档示例统一 `::` 禁点号（agent-guide 点号笔误已随手修）
+11. **errors.md 登记模块类错误码**：模块不存在/循环导入/可见性不足等入号段规则
+12. **定案回写**：以上逐条回写 `plans/01` §模块 + `docs/compiler/errors.md`，回写过审后 M1 T1 方可开工
+
+- 落点：`plans/01-language.md` §模块、`docs/compiler/errors.md`
+- 验收：12 条逐条有定案与回写 diff；`docs/agent-guide.md` 示例与规范零矛盾；`docs/iter/m1.md` T1 前置勾选本项
+
+## TODO-L2 · 结构体接口（Rust trait 形态）——两路线 ADR 定案
+
+- 状态：待开工（语法进 `plans/01` EBNF 须在 M1 T1 前；语义检查属 M3 `sema/mono`；先过 ADR）
+- 背景：结构体接口可行，两条路线需 ADR 定案；`plans/00:54` "不引入 trait 对象/vtable 层"红线的边界需 ADR 划清。
+
+- **路线 A（推荐，零新关键字）**：`[[interface]]` 函数指针表 struct + `[[impl(Shape)]]` 标注——
+  该属性形态已被现文法接受（`plans/01:346` `attr_item := ident [ "(" ident ")" ]`）；
+  本质是手动 vtable 的编译期强化（签名/完备性由 clc 校验）；静态分发单态化，显式 `dyn` 才付费
+  （对齐 `plans/00:86`/`plans/00:133`）。
+- **路线 B（`interface`/`impl` 上下文关键字）**：更 Rust 味，但 4→6 词须走 ADR（先例 ADR-012），
+  动 `cl$` 集合 + 词法 718 断言。
+- **红线边界（ADR 必答）**：接口 vtable 是显式选择加入（opt-in），drop glue 仍无 vtable——
+  "不引入 trait 对象/vtable 层"铁律不破的判定标准写进 ADR。
+- 落点：语法进 `plans/01-language.md` EBNF（M1 T1 前）→ 语义检查属 M3 `sema/mono`；clc 现状 M0 仅词法，窗口正好
+- 验收：ADR（`plans/07`）定路线；EBNF 产生式回写；compile-fail 用例（接口未实现完/签名不符/dyn 付费点）随 M1/M3 批次落地
+
+## TODO-L3 · const 分层定案（指针层已有，值/字段/owned 层空白）
+
+- 状态：待开工（与 TODO-R1 三件套 const 视图联动，规范先行）
+- 现状：指针层已有定义——`const T*` = 共享借用（`plans/01:115` 指针三档、`plans/01:234` 借用规则）；
+  值/字段/owned 层全空白（EBNF type 产生式无 const）。
+- 定案点：
+  - `const T`（值不可变）与 `const T*`（共享借用）的关系与语法位
+  - struct 字段级 const（声明期固定字段）是否进 MVP
+  - owned 句柄的 const 视图（如 `const Str` 只读视图 vs `[]u8` 可变视图，联动 TODO-R1 矛盾 1 定案）
+- 落点：`plans/01-language.md` EBNF type 产生式 + 对应语义节
+- 验收：const 全层级语义表 + EBNF 产生式回写；TODO-R1 三件套 const 视图设计引用本定案
 
 ## 3. 已完成
 
