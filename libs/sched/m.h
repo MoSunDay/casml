@@ -10,15 +10,16 @@
 #include "p.h"
 
 /*
- * M（内核线程封装）与 M 池对外 API（R3-1/T4）。
+ * M（内核线程封装）与 M 池对外 API（R3-1/T4 → R3-2/T2 增唤醒原语）。
  * 零锁零自旋：生命周期状态用 C11 atomics；M 闲置只用 sem_wait 阻塞 park（无忙等、无虚假唤醒忙转）。
  * 调度循环本体属 B3——本批次 M 醒来后确认未关停即重新 park。
+ * 唤醒：G 就绪后调用 sched_wake_one()，认领（CAS M_PARKED→M_RUNNING）并 post 一个 parked M。
  */
 
 typedef enum sched_m_state {
     M_IDLE = 0,  /* 零值：未启动 */
-    M_RUNNING,   /* 已 spawn，未 park（含刚被唤醒的瞬间） */
-    M_PARKED,    /* 阻塞在 park 信号量上 */
+    M_RUNNING,   /* 已 spawn，未 park（含刚被唤醒的瞬间、已被唤醒者认领但尚未 post 到位的瞬间） */
+    M_PARKED,    /* 阻塞在 park 信号量上，或正进入阻塞——唯一可被 sched_wake_one 认领的状态 */
     M_DEAD       /* 已退出，待 join / 已 join */
 } sched_m_state_t;
 
@@ -49,6 +50,18 @@ int sched_shutdown(void);
 unsigned sched_m_count(void);        /* 已启动且未关停的 M 数；关停完成后为 0 */
 unsigned sched_m_parked_count(void); /* 当前阻塞在 park 上的 M 数（测试断言零忙等） */
 unsigned sched_p_count(void);        /* 已 init 且未 destroy 的 P 数 */
+unsigned sched_m_wakeups(void);      /* 累计从 sem_wait 返回的次数（零丢失唤醒的可观测证据） */
+unsigned sched_m_parked_low(void);   /* parked 低水位：只要发生过唤醒就低于启动时的 M 数 */
+
+/*
+ * 唤醒一个 parked M：G 入队后调用一次（T3/T4 接入；本批次只提供原语）。
+ * 认领 = CAS M_PARKED→M_RUNNING 独占唤醒权，故一次调用最多 post 一个 M、一个 M 每次 park
+ * 至多被认领一次（防惊群）；sem 计数持久 ⇒ post 早于 park 不丢唤醒。
+ * 返回 1 = 已认领并 post；0 = 无可认领的 M（未启动，或全部在运行 / 已被别的唤醒者认领——
+ * 此时本 G 会被某个醒着的 M 取走，调用方无需重试）。
+ * 契约：不得与 sched_shutdown 并发调用（M 线程内部调用安全：join 完成前 sem 不销毁）。
+ */
+int sched_wake_one(void);
 
 /* 编译期锁定：M 状态字必须永远无锁。 */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "M state word must be always lock-free");

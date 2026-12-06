@@ -95,6 +95,12 @@ echo "== libs/sched runq multi-consumer / steal_half tests (ASan+LSan) =="
 # 同上 timeout 120：并发 pop / 偷取竞争若挂死（丢 G 导致消费者永不收工），以 124 显式红。
 ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_runq_test
 
+echo "== libs/sched global queue (vyukov MPMC) + wake primitive tests (ASan+LSan) =="
+"$CC" $CFLAGS -fsanitize=address -fsanitize=leak -Ilibs/sched \
+    -o build/sched_globalq_test tests/sched_globalq_test.c build/libsched.a -lpthread
+# timeout 120：MPMC 丢条目或唤醒丢失都会让消费者/M 永不收工，以 124 显式红而非卡死 CI。
+ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_globalq_test
+
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
 

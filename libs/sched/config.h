@@ -22,6 +22,9 @@
 /* 默认 P 数（未指定 nprocs 时的缺省）。 */
 #define SCHED_DEFAULT_NPROCS 4u
 
+/* 全局队列容量（R3-2/T2，vyukov 有界 MPMC 环），必须为 2 的幂（槽位按 mask 取、序号按容量推进）。 */
+#define SCHED_MAX_GLOMQ 4096u
+
 /* work-stealing 偷取比例（B4 预留）：一次偷走受害者本地队列的 1/2。 */
 #define SCHED_STEAL_NUMER 1u
 #define SCHED_STEAL_DENOM 2u
@@ -41,6 +44,10 @@ enum {
 /* runq 容量必须是 2 的幂：单调 head/tail 计数器按 mask 取槽。 */
 #define SCHED_RUNQ_POW2 ((SCHED_MAX_RUNQ_PER_P & (SCHED_MAX_RUNQ_PER_P - 1u)) == 0u)
 _Static_assert(SCHED_RUNQ_POW2, "SCHED_MAX_RUNQ_PER_P must be power of two");
+
+/* 全局队列容量必须是 2 的幂：槽位序号按 (pos & mask) 取槽、消费后按 pos + 容量 归还。 */
+#define SCHED_GLOMQ_POW2 ((SCHED_MAX_GLOMQ & (SCHED_MAX_GLOMQ - 1u)) == 0u)
+_Static_assert(SCHED_GLOMQ_POW2, "SCHED_MAX_GLOMQ must be power of two");
 
 /* G 栈大小必须整页且不小于一页：mmap 长度与池化对齐前提。 */
 _Static_assert((SCHED_G_STACK_SIZE % 4096u) == 0u, "G stack size must be page multiple");

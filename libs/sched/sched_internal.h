@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "g.h"
+#include "globalq.h"
 #include "m.h"
 #include "p.h"
 
