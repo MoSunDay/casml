@@ -4,8 +4,8 @@
 // 并发契约
 //   * runq 为 grin 式单调计数环：tail 仅由该队列的唯一生产者写（本地 M；对偷取者而言是自己 dst 的唯一
 //     生产者），head 由多个消费者经 CAS 推进——本地 pop 与 steal_half 共用同一条"抢 head"竞争路径。
-//     push ：relaxed 读自有 tail、acquire 读 head 判满 → 普通写 slot[tail & mask] → release 存 tail+1。
-//     pop  ：acquire 读 head、acquire 读 tail 判空 → 预读 slot[head & mask] → CAS head→head+1（release）；
+//     push ：relaxed 读自有 tail、acquire 读 head 判满 → 原子写 slot[tail & mask]（relaxed，防败者预读竞争）→ release 存 tail+1。
+//     pop  ：acquire 读 head、acquire 读 tail 判空 → acquire 预读 slot[head & mask]（原子读，胜出路径不受回绕写污染）→ CAS head→head+1（release）；
 //            胜者返回预读值，败者丢弃预读值、重读重试。
 //     steal：acquire 读 head、acquire 读 tail → n = len/2（len==1 取 1，见函数内取舍注释）→ 预读 n 个槽
 //            → 一次 CAS head→head+n（release）；胜者返回首个、其余按序 push 进 dst；败者返回 NULL 不重试。
@@ -87,7 +87,9 @@ int runq_push(sched_runq_t *q, sched_g_t *g)
         return SCHED_ERR_FULL; /* 满：不入队，由调用者决定丢弃/退避 */
     }
 
-    q->slot[tail & RUNQ_MASK] = g; /* 普通写：由下方 release 发布 */
+    /* 原子写（relaxed）：与消费者的 acquire 读配对成原子×原子，消除"败者预读值 × 生产者回绕复用写"的
+     * C11 数据竞争（TSan 实报）。可见性发布边仍由下方 release 存 tail 承担，槽写本身无需更强序。 */
+    atomic_store_explicit(&q->slot[tail & RUNQ_MASK], g, memory_order_relaxed);
     atomic_store_explicit(&q->tail, tail + 1u, memory_order_release);
     return SCHED_OK;
 }
@@ -110,7 +112,11 @@ sched_g_t *runq_pop(sched_runq_t *q)
 
         /* 预读槽位（CAS 之前）：head 尚未推进，生产者不可能复用该槽；tail 已 acquire，槽已发布。
          * SAFETY 详见文件头：CAS 之后再读会在满队时与生产者的槽复用相撞。 */
-        sched_g_t *g = q->slot[head & RUNQ_MASK];
+        /* 预读槽位（CAS 之前）：head 尚未推进，生产者不可能复用该槽；tail 已 acquire，槽已发布。
+         * SAFETY 详见文件头：CAS 之后再读会在满队时与生产者的槽复用相撞。acquire 读同时把本读
+         * 钉在自身 CAS 之前（后发内存操作不得重排到 acquire 读之前）——胜出路径上 head==h 封锁
+         * 生产者第 CAP 格回绕写，故读到的必是本批旧 G；落败路径值为原子读、任意旧新皆良定义。 */
+        sched_g_t *g = atomic_load_explicit(&q->slot[head & RUNQ_MASK], memory_order_acquire);
 
         /* CAS 抢 head：胜者独占该 G；release 发布推进，生产者 acquire 读到后才可复用槽。
          * 失败序 relaxed——重试依赖循环顶部的显式 acquire 读；weak 的伪失败同样走重读。 */
@@ -160,10 +166,11 @@ sched_g_t *steal_half(sched_runq_t *victim, sched_runq_t *dst)
     /* 预读这批槽（CAS 之前，理由同 runq_pop）：首个直接返回，其余暂存栈上定长缓冲。
      * 不一致快照下预读可能含已被消费的旧槽（甚至生产者环绕复用后的新 G）——无害：
      * 只要 head 已被推进，下方 CAS 必然落败，预读值整体弃用。 */
-    sched_g_t *first = victim->slot[head & RUNQ_MASK];
+    /* 同 runq_pop：acquire 原子读——胜出路径 head==h 封锁回绕写，读到必是本批旧 G；落败路径原子读无 UB。 */
+    sched_g_t *first = atomic_load_explicit(&victim->slot[head & RUNQ_MASK], memory_order_acquire);
     sched_g_t *rest[RUNQ_STEAL_MAX];
     for (unsigned i = 1u; i < n; i++) {
-        rest[i - 1u] = victim->slot[(head + i) & RUNQ_MASK];
+        rest[i - 1u] = atomic_load_explicit(&victim->slot[(head + i) & RUNQ_MASK], memory_order_acquire);
     }
 
     /* 一次 CAS 推进 n：胜者独占 [head, head+n) 这批 G；release 发布推进供生产者判满/复用槽。

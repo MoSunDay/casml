@@ -18,7 +18,7 @@
 typedef struct sched_runq {
     _Atomic unsigned head; /* 消费者经 CAS 推进（单调递增，自由溢出按模运算仍成立）；生产者 acquire 读以判满/复用槽 */
     _Atomic unsigned tail; /* 仅生产者写（单调递增，release 发布槽位） */
-    sched_g_t *slot[SCHED_MAX_RUNQ_PER_P];
+    sched_g_t *_Atomic slot[SCHED_MAX_RUNQ_PER_P]; /* 元素为原子指针（_Atomic 修饰指针本身） */ /* 原子访问：消费者 acquire 读（含 CAS 前预读）× 生产者 relaxed 写，杜绝败者预读 × 生产者回绕写的 C11 竞争 */
 } sched_runq_t;
 
 typedef enum sched_p_state {
