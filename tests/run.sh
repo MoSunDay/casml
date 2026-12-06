@@ -126,6 +126,15 @@ echo "== libs/sched G lifecycle + spawn/join tests (ASan+LSan; ucontext via fibe
 # ASan × ucontext 采用方案 A（libs/sched/fiber_asan.h weak 注解），保 ASan 覆盖；取舍见 docs/iter/r3-2.md §7。
 ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_g_test
 
+echo "== libs/sched T4/T5 runtime tests: findrunnable loop, switchto/yield, guard page, steal, shutdown drain (ASan+LSan) =="
+# 测试 TU 跨 sched_g_yield 存活的 G 帧同样会迁移线程（G 在 M1 让出、M2 恢复），与 libs/sched/Makefile 对 gswitch.o
+# 的处置一致：关闭栈保护（canary 每线程一份，跨线程返回必败）。库侧规则见 gswitch.h sched_g_yield 注释。
+"$CC" $CFLAGS -fsanitize=address -fsanitize=leak -fno-stack-protector -Ilibs/sched \
+    -o build/sched_rt_test tests/sched_rt_test.c build/libsched.a -lpthread
+# timeout 120：丢唤醒（M 睡死）/ 丢 G（join 永阻）/ 关停排空不收尾都以 124 显式红而非卡死 CI。
+# 守护页用例 fork 子进程撞 PROT_NONE 页，父进程 waitpid 断言 SIGSEGV；冒烟 1e3 G、排空 300 G（T7 再扩 1e5）。
+ASAN_OPTIONS=detect_leaks=1 timeout 120 ./build/sched_rt_test
+
 echo "== clbuild audit (tier passthrough: snapshot + sha256 + flag whitelist) =="
 "$ROOT/tools/clbuild/clbuild.sh" --verbose audit
 

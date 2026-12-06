@@ -9,8 +9,9 @@
 //   每次失败保留已分配的 G（不反复 mmap/munmap），耗尽后 g_recycle 回收并返回 SCHED_ERR_FULL。
 // - sched_join：sem_wait(done) 阻塞；trampoline 置 G_DEAD 后由切入方 g_dead_finish sem_post，
 //   sem_wait 返回 ⇒ post 之前的状态写（G_DEAD、栈已归还）对 joiner 可见（信号量 happens-before）。
-//   返回后 g_recycle 回收结构（句柄消耗）。g->state / joinable 的预检只对"静默的陈旧句柄"有意义
-//   （结构已被回收 → G_FREE），并发复用中的句柄属调用方 use-after-free，尽力检出不保证。
+//   返回后 g_recycle 回收结构（句柄消耗）。睡前预检只读 joinable（入队前写、回收时清零：对合法句柄不与 M 并发；
+//   G 运行期间的 state 由 M 普通写，睡前读 state 是数据竞争），只对"静默的陈旧句柄"有意义，
+//   并发复用中的句柄属调用方 use-after-free，尽力检出不保证。
 // - 全局队列按需 init：sched_globalq_init 自身 CAS 幂等，重复 init 返回 SCHED_ERR_STATE 视为已就绪。
 //
 // 内存配对义务
@@ -25,36 +26,14 @@
 #define _DEFAULT_SOURCE
 
 #include <errno.h>
-#include <time.h>
 
+#include "backoff.h" /* 有界休眠退避（R3-2/T4 自本文件提出：spawn / yield 重入队 / 空闲 M 共用） */
 #include "config.h"
 #include "g.h"
 #include "globalq.h"
 #include "m.h"
 #include "p.h"
 #include "sched.h"
-
-/* 第 k 次失败后的休眠时长：MIN_NS << k，单次封顶 MAX_NS。 */
-static unsigned backoff_ns(unsigned k)
-{
-    unsigned ns = SCHED_SPAWN_BACKOFF_MIN_NS;
-
-    while (k > 0u && ns < SCHED_SPAWN_BACKOFF_MAX_NS) {
-        ns <<= 1;
-        k--;
-    }
-    return ns > SCHED_SPAWN_BACKOFF_MAX_NS ? SCHED_SPAWN_BACKOFF_MAX_NS : ns;
-}
-
-/* 阻塞休眠 ns 纳秒（零忙等）：EINTR 后以 remain 续睡，睡满才返回。 */
-static void backoff_sleep(unsigned k)
-{
-    struct timespec req = {0, 0};
-
-    req.tv_nsec = (long)backoff_ns(k);
-    while (clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &req) == EINTR) {
-    }
-}
 
 /* 全局队列兜底：按需 init（CAS 幂等）；已 init 的 SCHED_ERR_STATE 视为就绪。 */
 static int globalq_ready(void)
@@ -104,7 +83,8 @@ int sched_spawn(sched_g_entry entry, void *ctx, sched_g_t **out)
 
     for (attempt = 0u; attempt < SCHED_SPAWN_BACKOFF_TRIES; attempt++) {
         if (attempt > 0u) {
-            backoff_sleep(attempt - 1u); /* 有界休眠退避：递增、封顶、禁忙等 */
+            sched_backoff_sleep(sched_backoff_ns(attempt - 1u, SCHED_SPAWN_BACKOFF_MIN_NS,
+                                                   SCHED_SPAWN_BACKOFF_MAX_NS)); /* 有界休眠退避：递增、封顶、禁忙等 */
         }
         if (g == NULL) {
             const int rc = g_new((m != NULL) ? m->p : NULL, entry, ctx, &g);
@@ -146,7 +126,12 @@ int sched_join(sched_g_t *g)
     if (!g_in_table(g)) {
         return SCHED_ERR_INVAL;
     }
-    if (g->state == G_FREE || g->state == G_IDLE || g->joinable == 0u) {
+    /*
+     * 睡前预检只读 joinable，不读 state：G 运行期间 state 由 M 普通写（RUNNING/YIELDING/DEAD），此时读它是数据竞争
+     * （TSan 报告）；而三种该拒绝的句柄 joinable 皆已为 0——detached（spawn 期 0）、尚未 spawn（g_new 期 0）、
+     * 已被前一次 join 消耗（g_free 清零）。joinable 只在入队前由 spawn 写、回收时清零，对合法句柄不与 M 并发。
+     */
+    if (g->joinable == 0u) {
         return SCHED_ERR_STATE; /* 句柄已消耗 / 尚未入队 / detached（done 永不 post） */
     }
     while (sem_wait(&g->done) != 0 && errno == EINTR) {

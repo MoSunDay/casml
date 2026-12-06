@@ -13,16 +13,26 @@
 // - state：RUNNING→DEAD 在 trampoline 写（普通写，G 栈上）；g_dead_finish 在切入方栈上读 G_DEAD（同线程、switch 返回之后，
 //   无并发）；joiner 经 done 信号量（sem_post → sem_wait 的 happens-before）读到 G_DEAD。
 //   g_free 先置 G_FREE 再 push 自由表（release），下任持有者 pop（acquire）后 g_new 全量重填业务字段。
-// - 栈：p != NULL 走 P 栈池（p_stack_get/p_stack_put，P 私有——调用线程必须是该 P 的持有者）；NULL 直接 mmap/munmap。
+// - 栈：p != NULL 走 P 栈池（p_stack_get/p_stack_put，P 私有——调用线程必须是该 P 的持有者）；NULL 直接映射/归还。
+//   两条路径的 mmap/munmap 都经 gstack.c（R3-2/T5：guard 页 + 配对计数），本文件不直接触碰 mmap。
 //   栈归还在 g_dead_finish（切入方栈上）执行，G 自己的栈在 trampoline 返回前始终完整——归还即可能 munmap，
 //   绝不可在其上执行释放（对齐 Go：goexit 先 mcall 切回 g0 再 free 栈）。
 // - trampoline 读 G：切入方（T5 switchto / 测试泵）在 swapcontext 前写 g->ret_ctx 与 sched_current_m()->cur_g，
 //   同线程内先行发生于 trampoline 的读取（无跨线程访问）。glibc 在 makecontext 时快照 uc_link，故回切不走 uc_link。
+// - TSan fiber 注解（fiber_tsan.h）：fiber 惰性创建——trampoline 首次进入且 g->fiber == NULL 时 fiber_tsan_create，
+//   紧接着 fiber_tsan_switch_to(g->fiber)（本函数 no_sanitize_thread：其帧不进切入方线程的影子栈，否则每个 G 都在
+//   M 的影子栈上留下一条永不弹出的 entry）；回切与恢复侧注解在 gswitch.c。为什么不放在 g_new：TSan 把每个 fiber 当
+//   一个线程（ThreadState，线程表上限 8128 < SCHED_MAX_G = 8192），从未运行过的 G 不该占槽——否则"G 表耗尽"用例在
+//   TSan 下直接触发 TSan 自身的 "Thread limit exceeded"（实测 rc=66）。放在 trampoline 而非切入方：任何切入点
+//   （sched_switchto / 测试泵）都必然经过 trampoline，切入方无需承担创建义务。
 //
 // 内存配对义务
 // - 栈：p_stack_get ↔ p_stack_put（池满时其内部 munmap）；mmap ↔ munmap。g_new 任一步失败回滚已取得的栈；
 //   归还后 stack_base = NULL，重复回收幂等。
 // - sem：每个 g_new 成功的结构恰一次 sem_init，恰一次 sem_destroy（g_free）。
+// - TSan fiber（fiber_tsan.h）：每个"运行过"的 G 恰一次有效 fiber_tsan_create（trampoline 首次进入；非 TSan 构建返回
+//   NULL，每次进入都只是判空跳过），恰一次 fiber_tsan_destroy（g_free，在切入方 M 栈 / spawn 失败路径上——绝不在该
+//   fiber 自己的栈上；从未运行过的 G 句柄为 NULL，销毁为空操作）。
 // - 零动态内存：G 表为静态存储，无 malloc/free。
 //
 // 错误传播路径（纯返回码）
@@ -31,20 +41,13 @@
 // - g_recycle：SCHED_OK / SCHED_ERR_INVAL / SCHED_ERR_SYS。g_in_table：1 合法 / 0 非法。
 // - g_live_count / g_free_count：relaxed 观测快照。
 
-/* MAP_ANONYMOUS/MAP_STACK 为 libc 扩展，-std=c11 严格模式默认不暴露：须在首个系统头之前开启（沿用 p.c 最小面）。 */
-#define _DEFAULT_SOURCE
-
-#include <sys/mman.h>
-
 #include "config.h"
 #include "fiber_asan.h"
+#include "fiber_tsan.h"
 #include "g.h"
+#include "gstack.h"
 #include "m.h"
 #include "p.h"
-
-#ifndef MAP_STACK
-#define MAP_STACK 0
-#endif
 
 /* 自由表栈顶编码：低 32 位 idx、高 32 位 tag；idx == SCHED_MAX_G 为空哨兵（永不与合法 idx 相等）。 */
 #define G_FREE_IDX(h) ((unsigned)((h) & 0xffffffffu))
@@ -123,16 +126,14 @@ static sched_g_t *g_alloc(void)
     return &g_tab.gs[idx];
 }
 
-/* —— 栈（与 p.c 栈池配对：p == NULL 时与 p_stack_get 的非池路径同构） —— */
+/* —— 栈（与 p.c 栈池配对：p == NULL 时与 p_stack_get 的非池路径同构，映射层见 gstack.c） —— */
 
 static void *g_stack_mmap(void)
 {
-    void *stack = mmap(NULL, SCHED_G_STACK_SIZE, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    return stack == MAP_FAILED ? NULL : stack;
+    return gstack_map(); /* 可用区低地址（guard 之上）；失败 NULL */
 }
 
-/* 栈归还：p 池（池满由 p_stack_put munmap）或直接 munmap。幂等：已归还（NULL）直接 OK。 */
+/* 栈归还：p 池（池满由 p_stack_put 归还内核）或直接归还内核。幂等：已归还（NULL）直接 OK。 */
 static int g_release_stack(sched_p_t *p, sched_g_t *g)
 {
     void *stack = g->stack_base;
@@ -144,17 +145,21 @@ static int g_release_stack(sched_p_t *p, sched_g_t *g)
     if (p != NULL) {
         return p_stack_put(p, stack);
     }
-    return munmap(stack, SCHED_G_STACK_SIZE) == 0 ? SCHED_OK : SCHED_ERR_SYS;
+    return gstack_unmap(stack);
 }
 
 /* 结构归还自由表：sem_destroy 配对 → 清业务字段 → 置 G_FREE → push（release 发布）。栈不在此处理。 */
 static void g_free(sched_g_t *g)
 {
     (void)sem_destroy(&g->done);
+    fiber_tsan_destroy(g->fiber); /* TSan fiber 句柄归还：此刻不在该 fiber 的栈上（切入方栈 / 失败回滚路径） */
+    g->fiber = NULL;
     g->entry = NULL;
     g->ctx = NULL;
     g->next = NULL;
     g->ret_ctx = NULL;
+    g->ret_bottom = NULL;
+    g->ret_size = 0u;
     g->joinable = 0u;
     g->stack_size = 0u;
     g->state = G_FREE;
@@ -224,11 +229,14 @@ int g_new(sched_p_t *p, sched_g_entry entry, void *ctx, sched_g_t **out)
     g->ucp.uc_stack.ss_size = SCHED_G_STACK_SIZE;
     g->ucp.uc_link = NULL;
     makecontext(&g->ucp, g_trampoline, 0);
+    g->fiber = NULL; /* TSan fiber 惰性创建：首次切入（trampoline）时才建——从未运行的 G 不占 TSan 线程表槽，g_free 销毁 */
 
     g->entry = entry;
     g->ctx = ctx;
     g->next = NULL;
     g->ret_ctx = NULL;
+    g->ret_bottom = NULL; /* 回收复用的结构：T5 fiber 注解字段一并重填 */
+    g->ret_size = 0u;
     g->joinable = 0u;
     g->state = G_IDLE;
     atomic_fetch_add_explicit(&g_tab.live, 1u, memory_order_relaxed);
@@ -275,12 +283,16 @@ int g_recycle(sched_p_t *p, sched_g_t *g)
 
 /*
  * G 入口引导（makecontext 挂载，0 变参；在 G 自己的栈上运行）。
- * 1. 完成切入（ASan fiber 注解：新 fiber 首次进入），并记下切入方栈区间供回切注解用。
- * 2. 从当前 M 的 cur_g 取 G，调 entry(ctx)。
+ * 1. 完成切入（ASan fiber 注解：新 fiber 首次进入；TSan fiber 惰性创建 + 切入注解），并记下切入方栈区间供回切注解用——区间写入
+ *    g->ret_bottom/ret_size（R3-2/T5）：yield 的回切与这里的死亡回切都要用它声明"切回 M 栈"。
+ * 2. 从当前 M 的 cur_g 取 G，调 entry(ctx)。entry 内可经 sched_g_yield() 让出（gswitch.c）任意次。
  * 3. entry 返回 → G_DEAD。本函数绝不释放 G 自己的栈（归还即可能 munmap）；释放由切入方在回切后 g_dead_finish 完成。
- * 4. 回切：ASan 注解（本 fiber 将亡，不保存 fake stack）→ setcontext(g->ret_ctx)，不返回。
+ * 4. 回切：ASan 注解（本 fiber 将亡，不保存 fake stack；区间 = 最近一次恢复时记下的切入方栈）→ setcontext(g->ret_ctx)
+ *    （entry 返回后才读取——yield 可换 M），不返回。
  * 契约：切入方必须先设 sched_current_m()->cur_g = g 与 g->ret_ctx；违反时以线程退出代替未定义行为。
  */
+static void g_trampoline(void) __attribute__((no_sanitize_thread));
+
 static void g_trampoline(void)
 {
     const void *ret_bottom = NULL;
@@ -295,10 +307,21 @@ static void g_trampoline(void)
     if (g == NULL || g->ret_ctx == NULL) {
         pthread_exit(NULL); /* 不可能路径：切入方契约违反 */
     }
-    ret_ctx = g->ret_ctx; /* 回切目标先取到本地：DEAD 后结构可能被切入方立即回收 */
-    g->entry(g->ctx);
+    if (g->fiber == NULL) {
+        /* 首次切入：此刻 TLS cur_thread 仍是切入方（M）的 fiber，__tsan_create_fiber 内部临时切到新 fiber 再切回——
+         * 进入/返回落在同一 fiber 状态，影子栈配对不破。写在 G 自己的栈上：此刻 G 归本 M 独占（切入方阻塞在 swapcontext），
+         * 之后 g_free（切入方栈）与 sched_g_yield（本栈）读取，均为同线程先写后读。 */
+        g->fiber = fiber_tsan_create();
+    }
+    fiber_tsan_switch_to(g->fiber); /* TSan：已在本 G 的栈上，先切到本 fiber 再触碰 G 数据（非 TSan 构建：句柄 NULL，跳过） */
+    g->ret_bottom = ret_bottom; /* 非 ASan 构建下为 NULL/0（注解函数判空跳过） */
+    g->ret_size = ret_size;
+    g->entry(g->ctx);    /* entry 内可经 sched_g_yield 让出任意次：每次恢复 ret_ctx/ret_bottom 已被恢复方重写（可能换了 M） */
     g->state = G_DEAD;    /* 切入方回切后据此调用 g_dead_finish */
-    fiber_asan_switch_away(NULL, ret_bottom, ret_size);
+    fiber_asan_switch_away(NULL, g->ret_bottom, g->ret_size);
+    /* 回切目标必须在 entry 返回之后再取：若在调用前缓存，yield 跨 M 恢复后会 setcontext 进旧 M 已消亡的栈帧。
+     * 此刻结构仍归本 G 独占（切入方正阻塞在 swapcontext 里等我们回切，不可能先行回收）。 */
+    ret_ctx = g->ret_ctx;
     (void)setcontext(ret_ctx); /* 成功则不返回；失败（不可能）落到线程退出 */
     pthread_exit(NULL);
 }

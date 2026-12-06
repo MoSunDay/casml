@@ -13,17 +13,23 @@
 // - count / parked 是原子计数：count 只由所有者写（启动完成置 nprocs，回收归 0）；
 //   parked 由各 M 在 park 前加一、醒来后减一；wakeups / parked_low 为观测计数；
 //   各 getter 只做 acquire 读快照。
-// - 唤醒协议（T2，sched_wake_one ∥ m_park）：唤醒者只能经 CAS 把 M_PARKED 改成 M_RUNNING
+// - 唤醒协议（T2，sched_wake_one ∥ sched_m_park）：唤醒者只能经 CAS 把 M_PARKED 改成 M_RUNNING
 //   才 sem_post（认领 = 独占唤醒权）。M 侧先发布 state=M_PARKED 再递增 parked，故
 //   “parked > 0 ⇒ 至少一个 M 可认领（或已被认领）”；一次入队只认领一个 M，一个 M 每次 park
 //   至多被认领一次 ⇒ 防惊群。sem 计数持久 ⇒ post 早于 sem_wait 不丢唤醒（无需睡前检查）。
-// - 当前 M 身份（R3-2/T3）：_Thread_local 指针 t_cur_m，线程私有、无跨线程访问；
+// - 当前 M 身份（R3-2/T3，实现见 mident.c）：_Thread_local 指针，线程私有、无跨线程访问；
 //   M 线程入口自置，非 M 线程恒 NULL；g.c trampoline 经此读 m->cur_g（切入方在 swapcontext 前写入，
 //   同线程内先行发生于 trampoline 读取）。
 // - 关停序：shutdown 置 1（release）先于逐 M sem_post；M 醒来后以 acquire 复读 shutdown。
 //   sem_post 使 park 信号量计数持久 +1，即使 M 尚未进入 sem_wait 也绝不丢失唤醒；
 //   先 post 后 join 的次序保证每个已创建线程都被投递唤醒、join 必然返回，无永久阻塞。
 // - 等待只有阻塞 park 一种形态：sem_wait 挂起线程（EINTR 仅重试），零忙等、零自旋、零锁。
+// - M 主循环（R3-2/T4，本体 loop.c）：m_main → sched_loop_run；空闲时先有界休眠退避再经 sched_m_park 阻塞。sched_m_park 带
+//   "窗口复检"回调：发布 M_PARKED、递增 parked 后、sem_wait 前复检队列，命中则撤销 park 去执行，封死
+//   "入队 + 唤醒 CAS 落败 ∥ 本 M 随后睡死"窗口（sched_m_park 第 4 条）。
+// - 关停排空：shutdown 置 1 后 M 不再 park，消费三级队列直到"无在飞 G（running == 0）且队列皆空"才退出。running 在
+//   sched_loop_run 进 switchto 前加一、返回后（yield 重入队之后）减一；排空判据先读 running 后读队列——先入队后减一 +
+//   release/acquire 配对，yielded G 不可能在全体 M 退出后才入队。steals（loop.c）/ recheck_hits / running 只做观测与判据。
 //
 // 配对义务（全量回收，关停后残留线程数恒为 0）：
 // - sem_init 成功 ⇔ sem_destroy 恰好一次；pthread_create 成功 ⇔ pthread_join 恰好一次。
@@ -39,12 +45,13 @@
 // - sched_shutdown：SCHED_OK / SCHED_ERR_STATE（未启动或正在关停）/
 //   SCHED_ERR_SYS（join 失败；其余回收照常完成）。
 // - sched_wake_one：1 = 已认领并 post 一个 M；0 = 无可认领的 M（未启动，或全在运行/已被认领）。
+// - 调度循环观测：steals（loop.c，经 sched_loop_reset 在 start 归零）/ recheck_hits / running 均只做观测与排空判据，
+//   不参与唤醒协议。
 
 #include "sched_internal.h"
 
 #include <errno.h>
 #include <limits.h>
-#include <stdbool.h>
 #include <string.h>
 
 /*
@@ -59,15 +66,18 @@ static struct {
     _Atomic unsigned wakeups;  /* 累计从 sem_wait 返回的次数（零丢失唤醒的可观测证据） */
     _Atomic unsigned parked_low; /* parked 低水位：M 每次醒来记录（观测"parked 确实回落过"） */
     _Atomic unsigned wake_cur; /* 唤醒轮转游标：连续唤醒分散到不同 M（不影响正确性） */
-    _Atomic int shutdown;      /* 0 运行 / 1 要求退出 */
+    _Atomic unsigned running;  /* 正在 switchto 内执行 G 的 M 数（关停排空判据，见 SAFETY） */
+    _Atomic unsigned recheck_hits; /* park 窗口复检命中次数（T4：封窗口的可观测证据） */
+    _Atomic int shutdown;      /* 0 运行 / 1 要求退出（M 退出前须排空，见 loop.c） */
     _Atomic int started;       /* 0 未启动 / 1 已启动（CAS 所有权） */
 } g_pool;
 
 /*
- * 阻塞 park 一次（零忙等：等待只有 sem_wait 一种形态）。
- * 返回 false = 关停退出；true = 被唤醒（或被认领后立即返回），回调度循环复检队列。
+ * 阻塞 park 一次（零忙等：等待只有 sem_wait 一种形态）。契约见 m.h；回调类型 sched_park_recheck_fn 定义在 m.h。
+ * 返回 0 = 已请求关停（*out_g 仍可能非 NULL：复检命中，调用方先执行）；1 = 继续调度循环。
+ * *out_g 非 NULL = 窗口复检命中（撤销 park 去执行）；否则 = 从 sem_wait 返回（被认领唤醒，或先前认领留下的多余 post）。
  *
- * SAFETY（零丢失唤醒不变式，与 sched_wake_one 成对）：
+ * SAFETY（零丢失唤醒不变式，与 sched_wake_one 成对；本函数即 m.h 的 sched_m_park）：
  * 1. 先发布可认领态 state = M_PARKED（seq_cst），再递增 parked（seq_cst RMW）。
  *    ⇒ 不变式：parked > 0 时必存在"可认领（M_PARKED）或刚被认领（post 在途）"的 M，
  *       唤醒侧的有界扫描不会扑空——不会出现"有 M 在睡却无人可叫"的空洞。
@@ -75,18 +85,41 @@ static struct {
  *    常驻），故 M 无需"睡前先查有没有 post"——post 早到只表现为 sem_wait 立即返回。
  * 3. 防惊群：唤醒侧必须 CAS 把 M_PARKED 改成 M_RUNNING 才能 post，一个 M 每次 park 至多被
  *    认领一次，一次入队也只认领一个 M ⇒ 多 G 入队最多唤醒"parked 数"个 M。
- * 4. T4 接入点（复检窗口）：递增 parked 之后、sem_wait 之前必须复检队列（findrunnable）。
- *    若此处取到 G，须 state = M_RUNNING、parked-- 后去执行；该窗口若恰好被认领，会留下一次
- *    多余 post（无害：下次 park 立即返回并复检队列，不丢唤醒）。
+ * 4. T4 复检窗口：递增 parked 之后、sem_wait 之前复检队列（recheck 回调）。若取到 G，
+ *    须 state = M_RUNNING、parked-- 后去执行。为什么封得住：唤醒侧"入队(release) → CAS 认领"
+ *    与本 M "发布 PARKED(seq_cst) → parked++(seq_cst RMW) → 复检(acquire)"成对——
+ *    (a) 认领 CAS 读到 PARKED 并成功 ⇒ post 在途，本 M 不会睡死；
+ *    (b) 认领 CAS 落败（读到 RUNNING ⇒ 先于本 M 发布 PARKED）⇒ 对方入队先于对方 CAS 全局可见，而本 M 的
+ *        PARKED 发布已由 parked++（seq_cst RMW）冲刷，复检读必在二者之后 ⇒ 必见该 G。二者必居其一，
+ *    不存在"既无 post 又复检为空"的交错。窗口内若恰好被认领会留下一次多余 post（无害：下次 park 立即返回）。
+ *    复检的可见范围必须覆盖"入队方会写入的全部队列"：唤醒只认领一个 M，G 若入的是别的 P 的本地 runq
+ *    （G 在自己的 M 上 spawn 后阻塞、钉住该 M），本 M 的本地/全局快路径看不到 ⇒ 复检必须含一轮有界偷取
+ *    （loop.c park_recheck：steal_half 以 acquire 读 victim tail，同一论证）。否则 (b) 情形下本 M 睡死而无人消费。
+ * 5. M 状态机迁移点（RUNNING↔PARKED）全在本函数：进入 = 发布 M_PARKED（1.）；退出 = 复检命中（3a.）或
+ *    sem_wait 返回（3b.），两处都回写 M_RUNNING（release）。M_PARKED 是唯一可被 CAS 认领的状态——认领成功
+ *    即等价于"票据"：唤醒者独占本 M 的 post 权。
  */
-static bool m_park(sched_m_t *m)
+int sched_m_park(sched_m_t *m, sched_park_recheck_fn recheck, sched_g_t **out_g)
 {
+    sched_g_t *g;
+
+    *out_g = NULL;
     /* 1. 先发布可认领态：唤醒侧只认领 M_PARKED（seq_cst 与认领 CAS 同序）。 */
     atomic_store_explicit(&m->state, M_PARKED, memory_order_seq_cst);
     /* 2. 再发布 park 意图：parked 是唤醒侧"还有没有 M 在睡"的判据。 */
     atomic_fetch_add_explicit(&g_pool.parked, 1u, memory_order_seq_cst);
 
-    /* 3.（T4 复检点）当前无 G 可跑：直接阻塞。被认领则 post 已在途，sem_wait 立即返回。
+    /* 3a.（T4 复检点）队列里已有 G：撤销本次 park 去执行（可能已被认领 ⇒ 留下一次多余 post，无害）。 */
+    g = recheck(m);
+    if (g != NULL) {
+        atomic_fetch_sub_explicit(&g_pool.parked, 1u, memory_order_seq_cst);
+        atomic_store_explicit(&m->state, M_RUNNING, memory_order_release);
+        atomic_fetch_add_explicit(&g_pool.recheck_hits, 1u, memory_order_relaxed);
+        *out_g = g;
+        return atomic_load_explicit(&g_pool.shutdown, memory_order_acquire) == 0 ? 1 : 0;
+    }
+
+    /* 3b. 当前无 G 可跑：直接阻塞。被认领则 post 已在途，sem_wait 立即返回。
      * EINTR 错误重试：仍是阻塞等待，不是忙等（信号不打掉信号量计数）。 */
     while (sem_wait(&m->park) == -1 && errno == EINTR) {
     }
@@ -103,11 +136,12 @@ static bool m_park(sched_m_t *m)
     /* 可观测证据：真正从 sem_wait 返回的次数。relaxed——只做计数，不参与同步。 */
     atomic_fetch_add_explicit(&g_pool.wakeups, 1u, memory_order_relaxed);
 
-    return atomic_load_explicit(&g_pool.shutdown, memory_order_acquire) == 0;
+    return atomic_load_explicit(&g_pool.shutdown, memory_order_acquire) == 0 ? 1 : 0;
 }
 
 /*
- * M 线程入口：阻塞 park → 被唤醒 → 未关停则回到调度循环复检（T4 接入）→ 重新 park。
+ * M 线程入口：线程身份 → 调度循环（loop.c：findrunnable → switchto；空闲则有界退避 + sched_m_park）→ 关停且排空后返回。
+ * 返回置 M_DEAD；join 与信号量销毁由 sched_shutdown 完成。
  */
 static void *m_main(void *arg)
 {
@@ -116,9 +150,7 @@ static void *m_main(void *arg)
     /* 线程身份先于一切：g.c trampoline / sched_spawn 经 sched_current_m() 取本 M（cur_g、p）。 */
     sched_set_current_m(m);
     atomic_store_explicit(&m->state, M_RUNNING, memory_order_release);
-    while (m_park(m)) {
-        /* B3 调度循环在此接入：醒来后复检队列，取不到 G 则重新 park。 */
-    }
+    sched_loop_run(m);
     atomic_store_explicit(&m->state, M_DEAD, memory_order_release);
     return NULL;
 }
@@ -167,6 +199,8 @@ static void m_release(unsigned p_inited, unsigned sem_inited)
     atomic_store_explicit(&g_pool.wakeups, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.parked_low, UINT_MAX, memory_order_relaxed);
     atomic_store_explicit(&g_pool.wake_cur, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.running, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.recheck_hits, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.shutdown, 0, memory_order_relaxed);
 }
 
@@ -191,6 +225,9 @@ int sched_start(unsigned nprocs)
     atomic_store_explicit(&g_pool.wakeups, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_pool.parked_low, UINT_MAX, memory_order_relaxed);
     atomic_store_explicit(&g_pool.wake_cur, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.running, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.recheck_hits, 0u, memory_order_relaxed);
+    sched_loop_reset(); /* 调度循环观测计数（偷取等）与 M 池同步归零：每轮 start 都从干净快照起算 */
 
     for (i = 0; i < nprocs; i++) {
         rc = p_init(&g_pool.ps[i], i);
@@ -229,6 +266,11 @@ fail:
     return rc;
 }
 
+/*
+ * 关停（R3-2/T4 扩展为"排空后退出"）：shutdown=1（release）→ 逐 M post 唤醒 → join。
+ * M 读到 shutdown 即进入排空模式（loop.c）：不再 park，消费三级队列直到"无在飞 G 且队列皆空"才返回；
+ * 故 join 返回 ⇒ 在飞 G 已跑完、队列为空、joinable 的 done 已 post（随后 join 句柄立即返回）。残留线程恒为 0。
+ */
 int sched_shutdown(void)
 {
     unsigned n;
@@ -240,9 +282,41 @@ int sched_shutdown(void)
     }
     atomic_store_explicit(&g_pool.shutdown, 1, memory_order_release);
     n = atomic_load_explicit(&g_pool.count, memory_order_acquire);
-    rc = m_reap(n);      /* 逐 M post 唤醒 → join 全部 */
+    rc = m_reap(n);      /* 逐 M post 唤醒 → join 全部（M 自行排空后退出） */
     m_release(n, n);     /* sem_destroy + p_destroy 全部 + 清零 */
     return rc;
+}
+
+sched_p_t *sched_p_slot(unsigned i)
+{
+    /* P 槽位数组访问器：仅 [0, count) 已 p_init；越界返回 NULL（供偷取遍历，不下沉池内布局）。 */
+    return i < atomic_load_explicit(&g_pool.count, memory_order_acquire) ? &g_pool.ps[i] : NULL;
+}
+
+int sched_m_shutdown_requested(void)
+{
+    return atomic_load_explicit(&g_pool.shutdown, memory_order_acquire) != 0;
+}
+
+unsigned sched_m_running_count(void)
+{
+    return atomic_load_explicit(&g_pool.running, memory_order_acquire);
+}
+
+void sched_m_running_enter(void)
+{
+    atomic_fetch_add_explicit(&g_pool.running, 1u, memory_order_acq_rel);
+}
+
+void sched_m_running_leave(void)
+{
+    /* release：此前 switchto 内的 yield 重入队（release 发布）必须先于本减一对排空判据可见。 */
+    atomic_fetch_sub_explicit(&g_pool.running, 1u, memory_order_release);
+}
+
+unsigned sched_m_park_recheck_hits(void)
+{
+    return atomic_load_explicit(&g_pool.recheck_hits, memory_order_relaxed);
 }
 
 unsigned sched_m_count(void)
@@ -265,12 +339,12 @@ unsigned sched_p_count(void)
  * 唤醒一个 parked M（T3/T4 入队路径在 G 入队后调用；本批次只提供原语，不接入具体入队点）。
  * 返回 1 = 已认领并 sem_post 一个 M；0 = 当前无可认领的 M。
  *
- * SAFETY（与 m_park 成对，零丢失唤醒 + 防惊群）：
+ * SAFETY（与 sched_m_park 成对，零丢失唤醒 + 防惊群）：
  * - 认领 = CAS 把 M_PARKED 改成 M_RUNNING：独占该 M 的唤醒权，并发唤醒者不会撞同一 M；
  *   只有处于 M_PARKED（已睡或正进入睡）的 M 才可被认领 ⇒ 一次调用最多 post 一个 M，
  *   多次调用唤醒的 M 数不超过真正 park 过的 M 数（"多 G 入队最多唤醒 parked 数个"）。
- * - 返回 0 不丢唤醒：无 M_PARKED 意味着所有 M 都醒着（T4 契约：M 在 park 前必复检队列）
- *   或已被别的唤醒者认领（post 在途）；两种情况下本 G 都会被某个醒着的 M 取走。
+ * - 返回 0 不丢唤醒：无 M_PARKED 意味着所有 M 都醒着（T4 契约：M 在 park 前必复检——三级队列 + 一轮偷取）
+ *   或已被别的唤醒者认领（post 在途）；两种情况下本 G 都会被某个醒着的 M 取走（含从别的 P 的本地 runq 偷走）。
  * - post 与 sem_wait 的先后无关紧要：信号量计数持久，早到不丢、晚到即醒。
  * - 有界扫描（≤ M 数）：每个 M 至多一次 CAS，不重试、不轮询（非自旋）。
  * - 调用契约：不得与 sched_shutdown 并发调用（与 start/shutdown 串行契约同类）。M 线程内部
@@ -307,21 +381,4 @@ unsigned sched_m_wakeups(void)
 unsigned sched_m_parked_low(void)
 {
     return atomic_load_explicit(&g_pool.parked_low, memory_order_acquire);
-}
-
-/*
- * 当前线程的 M（R3-2/T3）：C11 线程存储期指针——每线程一份，读写的都是本线程私有副本，零竞争、无序约束。
- * M 线程由 m_main 入口写入；非 M 线程恒 NULL（或测试泵注入的伪 M：只需 cur_g / p 两字段有效，
- * 其余字段不得被运行时触碰——trampoline 与 spawn 只读这两项）。
- */
-static _Thread_local sched_m_t *t_cur_m = NULL;
-
-sched_m_t *sched_current_m(void)
-{
-    return t_cur_m;
-}
-
-void sched_set_current_m(sched_m_t *m)
-{
-    t_cur_m = m;
 }

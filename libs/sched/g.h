@@ -22,6 +22,7 @@ typedef enum sched_g_state {
     G_IDLE,       /* 已 g_new，未入队（结构归调用方独占） */
     G_RUNNABLE,   /* 已挂到某 P 的 runq / runnext 或全局队列 */
     G_RUNNING,    /* 被某 M 持有执行中 */
+    G_YIELDING,   /* R3-2/T5：G 内 sched_g_yield 已让出——不在任何队列中，等切入方回切后把它重新入队（置回 G_RUNNABLE） */
     G_DEAD        /* entry 已返回，栈已归还池；joinable 的等待 join 消耗句柄后结构回收 */
 } sched_g_state_t;
 
@@ -33,7 +34,7 @@ typedef struct sched_g {
     void *ctx;             /* 入参（不可变约定，B7 channel 落地前仅约定） */
     void *stack_base;      /* mmap 区间低地址；NULL = 栈已归还（DEAD 之后恒 NULL） */
     size_t stack_size;     /* 栈字节数，恒等于 SCHED_G_STACK_SIZE */
-    sched_g_state_t state; /* 独占期内普通读写；RUNNING→DEAD 写经 done 信号量对 joiner 发布（见 g.c） */
+    sched_g_state_t state; /* 独占期内普通读写（G 运行期间归 M，其它线程不得读）；RUNNING→DEAD 写经 done 信号量对 joiner 发布（见 g.c） */
     struct sched_g *next;  /* 调度链表指针（侵入式单链，预留 runnext/等待队列） */
     /* —— R3-2/T3 新增 —— */
     ucontext_t ucp;        /* G 的执行上下文：g_new 经 getcontext+makecontext 初始化，trampoline 挂载（0 变参） */
@@ -41,6 +42,14 @@ typedef struct sched_g {
                             * glibc 在 makecontext 时快照 uc_link，故不走 uc_link，trampoline 末尾 setcontext(ret_ctx) */
     sem_t done;            /* join 信号量：trampoline DEAD 路径 post 一次；sem_init/sem_destroy 与 g_new/回收严格配对 */
     unsigned joinable;     /* 1 = sched_spawn 带 out 句柄（结构由 sched_join 归还）；0 = detached（trampoline 直接归还） */
+    /* —— R3-2/T5：ASan fiber 注解用的"切入方栈区间"（只在 G 自己的栈上读写：trampoline 首次进入与每次 yield 恢复时
+     * 由 fiber_asan_switch_in 回填；yield/死亡回切时作 start_switch_fiber 的目标栈）。非 ASan 构建恒为 NULL/0。 —— */
+    const void *ret_bottom; /* 切入方（M 栈）区间低地址 */
+    size_t ret_size;        /* 切入方（M 栈）区间字节数 */
+    /* —— R3-2/T4：TSan fiber 句柄（fiber_tsan.h）：惰性创建——trampoline 首次进入时建，g_free 销毁（在 M 栈上）；
+     * 切换点注解见 gswitch.c / trampoline。非 TSan 构建恒 NULL；从未运行过的 G 亦为 NULL（不占 TSan 线程表槽，上限 8128）。
+     * 每 G 一个（不按栈池复用）：fiber 的影子栈随 G 销毁释放，trampoline 永不返回的帧不跨 G 累积。 —— */
+    void *fiber;
     _Atomic uint64_t free_link; /* 自由表链：下一节点的 {idx, tag} 编码（仅结构在自由表时有意义；原子访问杜绝竞争） */
 } sched_g_t;
 

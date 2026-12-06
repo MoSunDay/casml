@@ -27,10 +27,12 @@
 //     steal_half 对 victim 的 len 同样按 CAP 封顶：head/tail 读之间 head 被推进会产生 > CAP 的差值。
 //
 // 内存配对义务（mmap/munmap 严格 1:1）
-//   * p_stack_get：池非空则 LIFO 弹出复用（零分配）；池空才 mmap(SCHED_G_STACK_SIZE) 一块。
-//   * p_stack_put：池未满入池顶；池满立即 munmap 归还内核，栈不会滞留在池外。
-//   * p_destroy：逐个 munmap pool_slots[0..pool_count)，任一失败只记录错误但继续释放其余，
+//   * p_stack_get：池非空则 LIFO 弹出复用（零分配）；池空才 gstack_map() 一块（R3-2/T5：映射含 guard 页，
+//     池内存的是"可用区低地址"句柄，复用时 guard 保持）。
+//   * p_stack_put：池未满入池顶；池满立即 gstack_unmap() 归还内核，栈不会滞留在池外。
+//   * p_destroy：逐个 gstack_unmap() pool_slots[0..pool_count)，任一失败只记录错误但继续释放其余，
 //     最后整结构清零（state 归 P_INIT、pool_count 归 0），因此幂等且不漏释放。
+//     mmap/munmap 配对计数在 gstack.c 集中记账（gstack_mmap_count == gstack_munmap_count 可断言）。
 //
 // 错误传播路径（错误一律经返回码，零隐藏全局）
 //   * SCHED_OK 成功；SCHED_ERR_INVAL 参数为 NULL；SCHED_ERR_FULL runq 满（容量满，区别于状态机错）；
@@ -39,21 +41,13 @@
 //   * p_stack_get 分配失败返回 NULL；runq_pop 队列空返回 NULL（不是错误）；
 //     steal_half 空队 / CAS 竞争落败返回 NULL（偷取数 0，不是错误）。
 
-/* MAP_ANONYMOUS/MAP_STACK 为 libc 扩展，-std=c11 严格模式默认不暴露：须在首个系统头之前开启。 */
-#define _DEFAULT_SOURCE /* 最小面：仅暴露 MAP_ANONYMOUS/MAP_STACK，不开全量 GNU 扩展 */
-
 #include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
-#include <sys/mman.h>
 
 #include "config.h"
+#include "gstack.h"
 #include "p.h"
-
-/* 可移植回退：个别平台（如 macOS）不提供 MAP_STACK，退化为普通匿名映射。 */
-#ifndef MAP_STACK
-#define MAP_STACK 0
-#endif
 
 #define RUNQ_MASK (SCHED_MAX_RUNQ_PER_P - 1u)
 
@@ -233,7 +227,7 @@ int p_destroy(sched_p_t *p)
         if (stack == NULL) {
             continue;
         }
-        if (munmap(stack, SCHED_G_STACK_SIZE) != 0) {
+        if (gstack_unmap(stack) != SCHED_OK) {
             rc = SCHED_ERR_SYS; /* 记录但不中断：其余栈仍须归还内核 */
         }
     }
@@ -256,9 +250,7 @@ void *p_stack_get(sched_p_t *p)
         return stack;
     }
 
-    void *stack = mmap(NULL, SCHED_G_STACK_SIZE, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    return stack == MAP_FAILED ? NULL : stack;
+    return gstack_map(); /* 池空：新映射（含 guard 页，见 gstack.c） */
 }
 
 int p_stack_put(sched_p_t *p, void *stack)
@@ -271,8 +263,8 @@ int p_stack_put(sched_p_t *p, void *stack)
         p->pool_count++;
         return SCHED_OK;
     }
-    /* 池满：立即归还内核，与 p_stack_get 的 mmap 配对。 */
-    return munmap(stack, SCHED_G_STACK_SIZE) == 0 ? SCHED_OK : SCHED_ERR_SYS;
+    /* 池满：立即归还内核，与 p_stack_get 的 gstack_map 配对（munmap 路径计入 gstack 计数）。 */
+    return gstack_unmap(stack);
 }
 
 unsigned p_stack_pool_len(const sched_p_t *p)

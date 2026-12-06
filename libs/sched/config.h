@@ -51,6 +51,21 @@
 #define SCHED_SPAWN_BACKOFF_MAX_NS 10000000u
 #define SCHED_SPAWN_BACKOFF_TRIES 8u
 
+/*
+ * 空闲 M 退避（R3-2/T4）：findrunnable 一轮（runnext → 本地 → 全局 → 偷）落空后、park 之前的有界休眠。
+ * 第 k 轮连续空闲休眠 min(MIN_NS << k, MAX_NS)；取到 G 即归零。等待形态只有 clock_nanosleep（零忙等），
+ * 之后进入 sem_wait 阻塞 park——退避只是给"生产者已入队但唤醒 CAS 落败（本 M 尚未发布 PARKED）"的窗口
+ * 一次廉价复检机会，不是自旋。
+ */
+#define SCHED_IDLE_BACKOFF_MIN_NS 100000u
+#define SCHED_IDLE_BACKOFF_MAX_NS 1600000u
+
+/*
+ * 页大小（R3-2/T5 guard page）：libs/sched 白名单不含 unistd.h（无 sysconf），按目标平台 Linux/x86-64 固定 4 KiB；
+ * G 栈映射 = [guard 页 PROT_NONE][SCHED_G_STACK_SIZE 可用区]，guard 在低地址侧（栈向低地址生长，越界即撞 guard）。
+ */
+#define SCHED_PAGE_SIZE 4096u
+
 /* 统一错误码：错误经返回码传播（M3 后对齐 Result）。 */
 enum {
     SCHED_OK = 0,        /* 成功 */
@@ -72,7 +87,8 @@ _Static_assert(SCHED_RUNQ_POW2, "SCHED_MAX_RUNQ_PER_P must be power of two");
 _Static_assert(SCHED_GLOMQ_POW2, "SCHED_MAX_GLOMQ must be power of two");
 
 /* G 栈大小必须整页且不小于一页：mmap 长度与池化对齐前提。 */
-_Static_assert((SCHED_G_STACK_SIZE % 4096u) == 0u, "G stack size must be page multiple");
+_Static_assert((SCHED_PAGE_SIZE & (SCHED_PAGE_SIZE - 1u)) == 0u, "page size must be power of two");
+_Static_assert((SCHED_G_STACK_SIZE % SCHED_PAGE_SIZE) == 0u, "G stack size must be page multiple");
 _Static_assert(SCHED_G_STACK_SIZE >= 4096u, "G stack size must be at least one page");
 
 /* 栈池与 M 池规模下限。 */
@@ -85,5 +101,6 @@ _Static_assert(SCHED_MAX_G >= 1u && SCHED_MAX_G < 0xffffffffu, "G table size mus
 /* 退避参数：单次上限 ≥ 首次值，至少首发 + 一次重试，否则"有界退避"退化为立即 FULL。 */
 _Static_assert(SCHED_SPAWN_BACKOFF_MAX_NS >= SCHED_SPAWN_BACKOFF_MIN_NS, "backoff max must cover min");
 _Static_assert(SCHED_SPAWN_BACKOFF_TRIES >= 2u, "backoff needs at least one retry");
+_Static_assert(SCHED_IDLE_BACKOFF_MAX_NS >= SCHED_IDLE_BACKOFF_MIN_NS, "idle backoff max must cover min");
 
 #endif /* CASML_SCHED_CONFIG_H */

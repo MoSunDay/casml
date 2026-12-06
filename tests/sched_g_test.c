@@ -9,9 +9,13 @@
  *   - DEAD 收尾可直接驱动：g_dead_finish 对 joinable G post done（无 ucontext 参与）
  *   - 本地 runq 满 → 全局队列兜底；非 M 线程 spawn 直入全局队列
  *   - 两级队列皆满 / G 表耗尽 → 有界退避后 SCHED_ERR_FULL（耗时下界证明确实在睡、上界防挂死）；释放后可恢复
+ * T4 接入后的适配：真 M 主循环会立刻消费全局队列，故涉及"全局队列长度可直接断言"的两个用例先用 blocker G 把全部真 M
+ * 钉在信号量上（entry_blocker：非 M 线程 spawn → 全局队列 → 真 M 取走并阻塞），用例结束再放行、等其 DEAD 回收。
  * ASan × ucontext 定案：方案 A——切入/切出经 fiber_asan.h 注解，ASan 覆盖保留（不退化为仅 LSan）。
  */
 #include <assert.h>
+#include <errno.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,10 +24,12 @@
 #include <ucontext.h>
 
 #include "fiber_asan.h"
+#include "fiber_tsan.h" /* 测试泵自己做 swapcontext：TSan fiber 注解义务与 sched_switchto 相同 */
 #include "sched_internal.h"
 
 #define SPAWN_N 40u
 #define PAIR_N (3u * SCHED_STACK_POOL_MAX + 7u)
+#define REAL_MS 2u /* test_edges 里 sched_start(2u) 的真 M 数 */
 
 static sched_m_t t_m; /* 伪 M：仅 cur_g / p 被 trampoline 与 spawn 读取 */
 static sched_p_t t_p; /* 测试线程私有 P：栈池 + 本地 runq */
@@ -47,20 +53,79 @@ static double now_ms(void)
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
+/* —— 真 M 钉住/放行（T4：M 主循环会排空全局队列，直接断言队列长度前先把 M 全部阻塞）—— */
+
+static sem_t g_block_sem;                /* blocker G 的放行信号量（entry_blocker 在 M 线程上 sem_wait） */
+static _Atomic unsigned g_block_started; /* 已进入 sem_wait 的 blocker 数 */
+static _Atomic unsigned g_block_left;    /* 已从 sem_wait 返回的 blocker 数（此后不再触碰 g_block_sem） */
+
+static void entry_blocker(void *ctx)
+{
+    (void)ctx;
+    atomic_fetch_add_explicit(&g_block_started, 1u, memory_order_release);
+    while (sem_wait(&g_block_sem) != 0 && errno == EINTR) {
+    }
+    atomic_fetch_add_explicit(&g_block_left, 1u, memory_order_release);
+}
+
+/* 测试侧有界轮询（测试线程允许休眠轮询；上限防挂死，超时由调用方断言）。 */
+static void wait_for(const _Atomic unsigned *counter, unsigned want)
+{
+    struct timespec ts = {0, 100000L};
+
+    for (int t = 0; t < 10000 && atomic_load(counter) != want; t++) {
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void block_real_ms(void)
+{
+    assert(sem_init(&g_block_sem, 0, 0) == 0);
+    atomic_store(&g_block_started, 0u);
+    atomic_store(&g_block_left, 0u);
+    sched_set_current_m(NULL); /* 非 M 线程：直入全局队列 → 真 M 取走并阻塞在 sem_wait */
+    for (unsigned i = 0u; i < REAL_MS; i++) {
+        assert(sched_spawn(entry_blocker, NULL, NULL) == SCHED_OK);
+    }
+    wait_for(&g_block_started, REAL_MS);
+    assert(atomic_load(&g_block_started) == REAL_MS); /* 全部真 M 已钉住（≤1 s） */
+}
+
+static void release_real_ms(void)
+{
+    for (unsigned i = 0u; i < REAL_MS; i++) {
+        assert(sem_post(&g_block_sem) == 0);
+    }
+    wait_for(&g_block_left, REAL_MS);
+    assert(atomic_load(&g_block_left) == REAL_MS);
+    /* entry 返回 → trampoline DEAD → 切入方 g_dead_finish（detached 立即回收结构）：等 live 回落到 0 */
+    for (int t = 0; t < 10000 && g_live_count() != 0u; t++) {
+        struct timespec ts = {0, 100000L};
+        nanosleep(&ts, NULL);
+    }
+    assert(g_live_count() == 0u);
+    assert(sem_destroy(&g_block_sem) == 0);
+}
+
 /*
  * 手动泵（T4 调度循环未接入，测试线程扮演切入方/M）：切到 G 栈跑到 DEAD，切回后 g_dead_finish 收尾。
  * 切入协议：先设 g->ret_ctx（回切目标）与 cur_m->cur_g，再 swapcontext；ASan fiber 注解成对。
+ * TSan fiber 注解义务（gswitch.h / fiber_tsan.h）：切入方句柄在 swapcontext 前取得，切回后第一件事切回它——否则 TLS
+ * cur_thread 留在 G 的 fiber 上，紧随其后的 g_dead_finish → g_free 销毁该 fiber 后，后续任何 __tsan_func_entry 都在已释放的
+ * ThreadState 上写影子栈（实测 SEGV 于 0x6000xxxxxxxx）。两次注解都是真实的外部调用，编译器不会把它们挪过 swapcontext。
  */
 static void pump(sched_g_t *volatile g)
 {
     ucontext_t back;
     void *volatile fake_save = NULL;
+    void *const my_fiber = fiber_tsan_current(); /* TSan：切入方（测试线程主 fiber）句柄，切换前取得 */
 
     assert(g->state == G_RUNNABLE);
     g->ret_ctx = &back;
     t_m.cur_g = g;
     fiber_asan_switch_away((void **)&fake_save, g->stack_base, g->stack_size);
     swapcontext(&back, &g->ucp);
+    fiber_tsan_switch_to(my_fiber); /* TSan：切回后第一件事——先于任何 G / M 数据访问 */
     fiber_asan_switch_in(fake_save, NULL, NULL);
     t_m.cur_g = NULL;
     assert(g->state == G_DEAD);
@@ -202,6 +267,7 @@ static void test_local_full_global_fallback(void)
 {
     unsigned gq0;
 
+    block_real_ms(); /* 钉住真 M：全局队列长度才可直接断言（用例末尾由 test_full_backoff 放行） */
     sched_set_current_m(&t_m);
     for (unsigned i = 0u; i < SCHED_MAX_RUNQ_PER_P; i++) {
         assert(sched_spawn(entry_count, NULL, NULL) == SCHED_OK);
@@ -216,13 +282,13 @@ static void test_local_full_global_fallback(void)
     assert(sched_globalq_len() == gq0 + 2u && runq_len(&t_p.runq) == SCHED_MAX_RUNQ_PER_P);
     sched_set_current_m(&t_m);
 
-    assert(g_live_count() == SCHED_MAX_RUNQ_PER_P + 2u);
+    assert(g_live_count() == SCHED_MAX_RUNQ_PER_P + 2u + REAL_MS); /* +REAL_MS：钉住 M 的 blocker 仍存活 */
     drain_all();
-    assert(g_live_count() == 0u && runq_len(&t_p.runq) == 0u && sched_globalq_len() == 0u);
+    assert(g_live_count() == REAL_MS && runq_len(&t_p.runq) == 0u && sched_globalq_len() == 0u);
     assert(sched_globalq_destroy() == SCHED_OK); /* 排空后销毁；下次 spawn 按需重建 */
 }
 
-/* —— 两级皆满 / G 表耗尽 → 有界退避后 FULL；释放后恢复 —— */
+/* —— 两级皆满 / G 表耗尽 → 有界退避后 FULL；释放后恢复（承接上例：真 M 仍被钉住，末尾放行）—— */
 
 static void test_full_backoff(void)
 {
@@ -231,6 +297,7 @@ static void test_full_backoff(void)
     double t0, dt;
     int rc;
 
+    assert(atomic_load(&g_block_started) == REAL_MS); /* 前置：真 M 已钉住，全局队列填充期间不会被消费 */
     sched_set_current_m(&t_m);
     for (unsigned i = 0u; i < SCHED_MAX_RUNQ_PER_P; i++) {
         assert(sched_spawn(entry_count, NULL, NULL) == SCHED_OK);
@@ -239,7 +306,7 @@ static void test_full_backoff(void)
         assert(sched_spawn(entry_count, NULL, NULL) == SCHED_OK);
     }
     live0 = g_live_count();
-    assert(live0 == SCHED_MAX_RUNQ_PER_P + SCHED_MAX_GLOMQ);
+    assert(live0 == SCHED_MAX_RUNQ_PER_P + SCHED_MAX_GLOMQ + REAL_MS); /* live0 含存活的 blocker：表耗尽计数据此推算 */
 
     /* 两级皆满：退避累计名义值 12.7 ms（≥10 ms 证明确实阻塞休眠；上限防挂死） */
     t0 = now_ms();
@@ -265,8 +332,9 @@ static void test_full_backoff(void)
     }
     assert(g_live_count() == live0);
     drain_all();
-    assert(g_live_count() == 0u);
+    assert(g_live_count() == REAL_MS); /* 只剩钉住 M 的 blocker */
     assert(sched_globalq_destroy() == SCHED_OK);
+    release_real_ms(); /* 放行 blocker：真 M 跑完各自 G（DEAD 即回收）后回到空闲 park */
 }
 
 int main(void)

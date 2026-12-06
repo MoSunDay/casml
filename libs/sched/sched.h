@@ -26,7 +26,7 @@ int sched_spawn(sched_g_entry entry, void *ctx, sched_g_t **out);
  * 阻塞等待 G 到达 DEAD（sem_wait，零忙等），返回 SCHED_OK。
  * 句柄消耗语义：成功返回即回收 G 结构（句柄失效，不得再次 join / 解引用）；B6 接 owned 语言层前仅靠约定。
  * 返回：SCHED_OK / SCHED_ERR_INVAL（NULL 或不在 G 表内的句柄）/ SCHED_ERR_STATE（句柄已消耗、尚未 spawn
- *       或 detached G——其 done 永不 post）。并发重复 join 属调用方违约（第二个 join 可能永久阻塞）。
+ *       或 detached G——其 done 永不 post；睡前预检依据 joinable == 0，不读运行期 state）。并发重复 join 属调用方违约。
  */
 int sched_join(sched_g_t *g);
 
