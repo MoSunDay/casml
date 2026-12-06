@@ -11,11 +11,11 @@
 | M1 | clc MVP | C 子集解析+类型检查+CGen；hello/struct/import 运行；clbuild 混编 .cl+.c；上下文关键字 4 词按 01 §1 第 2 条落地（parser 禁全局保留字）；双向兜底硬条件：标识符优先 + 无声明回退关键字（compile-pass 同时覆盖 C 的 `x = move(y)` 与 casml 的语句起始 `move(b);`）；raw 解引用拒绝（E101）；使用未定值报错（E102）；未标记指针来源拒绝（E107：返回指针的 extern 仅 bindings 内声明/包装） |
 | M2 | 借检 v0；drop 全路径 / 跳转约束 / extern 默认契约 | 词法区域 loan 检查；use-after-move/冲突借用报错；compile-fail 框架；drop 全路径 exactly-once（return/break/continue/临时值）；goto/switch 跳转约束（B003）；static 禁持 owned（B004）；回调 'static 期限（B005）；arena 逃逸（B006）；extern 默认最严契约检查；逃逸通道封堵（E103）；聚合禁令（E104/E105）；借用逃逸（B008）；LSan 零泄露 |
 | M3 | 类型系统 | 泛型单态化、enum+match 穷尽、owned/drop；core v0；[[drop(fn)]] 绑定与 drop glue 直接调用（无 vtable）；聚合 glue 递归（struct 字段/数组元素逆序）；[[must_use]]（E106） |
-| M4 | C 互操作 | 头文件导入（cc -E）、extern 生命周期契约（[[retain]]/[[borrowed]]/[[nullable]]/[[noalias]]，违规 B007）、[[export]] 生成头、.cl+.c 混链 |
+| M4 | C 互操作 | 头文件导入（cc -E）、extern 生命周期契约（[[retain]]/[[borrowed]]/[[nullable]]/[[noalias]]，违规 B007）、[[export]] 生成头、.cl+.c 混链；契约登记制：放宽注解必登记 C 侧证据（man/源码行/测试），无登记即拒 |
 | M5 | ASM 互操作 | kernels + 三语言混编示例；SysV ABI 文档；tier 迁移演练：同一模块 .cl / --emit-c 冻结 C / .asm 内核三形态共存构建、差分一致 |
 | M6 | 库 | collections/io/net（ae 架构事件循环 + HTTP/1.1）/log/json；echo 示例 + 压测 |
-| M7 | 工具链 | NLL 借检、fmt/doc/最小 LSP、clcheck、CI 矩阵、cllift（C→.cl 提升） |
-| M8 | 对标/冻结 | bench 对齐手写 C；--emit-c 冻结示例；freeze manifest |
+| M7 | 工具链 | NLL 借检、fmt/doc/最小 LSP、clcheck（含 bindings 契约三重校验：注解自洽/登记完整/头文件启发式对撞）、CI 矩阵、cllift（C→.cl 提升） |
+| M8 | 对标/冻结 | bench 对齐手写 C；--emit-c 冻结示例；freeze manifest；bindings 契约测试 ASan/LSan 差分兜底 |
 | M9 | 自举 | clc 用 .cl 重写并通过自身测试 |
 
 ### 1.1 M8 验收标准（强化版，权威）
